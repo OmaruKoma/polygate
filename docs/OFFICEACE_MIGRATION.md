@@ -166,3 +166,16 @@ verification = "experimental"
   调度器按账号健康度轮换，未加 per-account pacer。真实压测后再补。
 - **签到封账**：PolyGate 的签到服务按业务日期（本地时区）记账；上游的
   daily 活动以北京时间 0 点换新，两者在当前时区配置（Asia/Shanghai）下一致。
+
+
+## 刷新令牌寿命（2026-11-29 实测）
+
+- 华为云 IAM 的 `refresh_token` **不是永久的**：账号 2026-10-30T06:26Z / 06:28Z 授权，
+  2026-11-29T11:24Z 起 `POST /*/v1/oauth2/tokens` 返回 `invalid_grant`，网关记
+  `AuthInvalid: refresh token can no longer be used; re-login is required`——与
+  "授权时间 + 30 天" 精确吻合；同日 10-31T01:41Z 授权的第三个账号当时仍可用。
+- 临时 AK/SK 只有约 2 小时，网关在到期前自动用 refresh token 轮换一次；refresh token
+  本身到期后**无法续期**，只能重新走浏览器授权。
+- 影响：临时 AK/SK 过期且 refresh 失败后，聊天/额度/签到都会失败（网关会换其它账号重试，
+  但该账号在管理台仍显示"有效"，直到再次探测）。建议每 30 天重授权一次，或收到 WARN
+  `OfficeAce credential refresh failed` 后立即重授权。

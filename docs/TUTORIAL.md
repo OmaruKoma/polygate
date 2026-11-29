@@ -276,6 +276,7 @@ curl -s http://127.0.0.1:8787/health
 | TeleAgent `4001 UserInfo JWT 解析失败` | 贴了旧令牌；重新跑 `teleagent-extract.cmd` 用最新 token |
 | `/v1/models` 为空 | 没有可用账号，或导入后没刷新目录；点「刷新目录」 |
 | 额度一直"未知" | 该 Provider 不支持额度，或还没点「刷新额度」 |
+| OfficeAce 突然全部失败，日志 `refresh token can no longer be used` | 华为云 refresh token 约 30 天到期，需在管理台重新授权该账号（临时 AK/SK 无法自行续期） |
 | SSE 变成一次性返回 | 反代缓冲；关 `proxy_buffering` 或换直通隧道 |
 | 别名请求偶发很慢 | 目标里有 CodeArts：它限制每 60 秒最多 3 次起播，排队是预期行为 |
 | 启动后 `/health` 长时间不响应 | 模型发现在等慢上游，等 20–50 秒再看 |
