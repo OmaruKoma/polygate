@@ -243,12 +243,31 @@ name = "Mock (development)"
 #   "model.extra" = "chat-lite"        # ids served but not listed upstream
 #
 # [[providers]]
+# kind = "qwenwork"
+# region = "cn"                       # the only deployment; "intl" is rejected
+# enabled = true
+#
+# 千问办公 desktop OAuth. `tools/qwenwork-extract.js` decrypts auth-v2.dat
+# (Electron safeStorage, v10 + DPAPI) and prints the access/refresh pair; import
+# it with POST /admin/api/auth/qwenwork/session ({"access_token": …,
+# "refresh_token": …}). The adapter refreshes an expired access token in memory
+# and mints the short-lived inference token itself. Refresh tokens last ~25 days;
+# re-import after that. The model catalogue is per account
+# (`GET /api/desktop/chat-modes`) and decides the wire format per model:
+# frontier models use Anthropic Messages, fast models OpenAI chat completions.
+#
+# [[providers]]
 # kind = "trae"
 # region = "cn"
 # enabled = true
 #
 #   [providers.options]
 #   "checkin.claim_enabled" = "false" # requires the 16-digit device id
+#
+# Claim opt-in is also the daily-schedule opt-in: with "true" every account of
+# that provider gets one schedule (00:05 Asia/Shanghai, per-account jitter up to
+# 5 min, 1 h catch-up) and the background scheduler claims once a day. A
+# schedule the operator disables is never recreated.
 
 # ---------------------------------------------------------------------------
 # Client identity (`client.identity`) — Web UI, Qoder, TRAE, WorkBuddy

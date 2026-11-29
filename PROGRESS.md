@@ -6313,3 +6313,49 @@ GET  /admin/api/accounts?kind=suanlidou&region=cn → 1 条，auth_status valid
   失败重试仍通过 `open_excluding` 走 CAS rebind，不会把上游会话带到新账号。
 - 验证：876 tests 全绿（新增 3 个：换模型不换会话 id、`user` 决定会话 id、
   亲和绑定不轮换账号且不伪造 upstream id）；clippy/fmt 干净。
+
+## §103 QwenWork（千问办公）Provider（2026-11-29）
+
+用户要求把本机 `QwenWorkCN` 桌面端接入为 Provider。逆向确认为 OAuth + MaaS 换票链，
+不是端点差异，落成独立 `src/providers/qwenwork/`：
+
+- 凭据：`auth-v2.dat`（Electron safeStorage v10 + DPAPI）解出
+  `access_token` / `refresh_token` / `expires_at`；`tools/qwenwork-extract.js` 只读解密。
+- 续期：access JWT 过期时 `POST https://qwenwork.cn/oauth2/token`（refresh grant）
+  在内存刷新；刷新结果进程内缓存，重新导入才写回数据库。
+- 换票：`POST https://gateway.qwenwork.cn/api/desktop-sessions`（实测 **201**）返回短时
+  MaaS token + `base_url`；按凭据指纹缓存到 `expires_at_ms - 5 min`。
+- 目录：`GET /api/desktop/chat-modes`（14 个模型，1M 上下文），`format` 决定方言；
+  Anthropic 方言走 `/v1/messages`，OpenAI 方言走 `/v1/chat/completions`。
+- 管理台：`POST /admin/api/auth/qwenwork/session`（先只读探测再落库，外部 id 用
+  refresh token 哈希，重导轮换同一账号）。
+- 实测（真实账号）：导入、`userinfo`、模型目录、`qwen4-max` / `flash` 的非流式与流式、
+  两种方言的工具调用（含流式参数分片）全部通过；额度与视觉未验证，能力位保持 false/未知。
+- 验证：`cargo test` 897 全绿、`clippy -D warnings`、`fmt --check` 干净；
+  本机临时实例（127.0.0.1:18787）完成上述端到端请求。
+- 未做：路由器部署与账号导入（需操作者在新版本上导入自己的 OAuth 对）；
+  refresh grant 未在网关内实测（测试窗口内 refresh token 已到期）。
+
+## §104 每日签到自动化与 QwenWork 提取脚本（2026-11-29）
+
+- **自动签到**：`checkin.claim_enabled = "true"` 现在是"每日计划"的显式开关。运行时把这些
+  Provider 的 `(kind, region)` 交给 `CheckinService`，`run_due` 每小时（内存节流）扫描一次，
+  给尚无计划的账号建默认计划：`Asia/Shanghai`（Intl 用 `UTC`）`00:05` 起、每账号每天
+  最多 5 分钟稳定抖动、1 小时补跑窗口、失败最多自动重试 2 次（仅限可重试类别）。
+  操作者禁用的计划不会被重建；关闭 `claim_enabled` 后调度器只做只读探测。
+- **QwenWork**：新增 `tools/qwenwork-extract.cmd`（与 teleagent 版同款 Node 检测 + UTF-8 包装）。
+- 验证：`cargo test` 898 全绿（新增 `enabled_providers_get_one_daily_schedule_without_a_click`，
+  覆盖首次建计划并执行、同日不重复、禁用后不重建）；clippy/fmt 干净；双目标构建通过。
+
+补充（同日）：
+- 管理台「账号管理」新增 QwenWork 子页签与 OAuth 令牌对导入表单（`web/index.html` + `web/app.js`），
+  导入成功后自动调用 `/admin/api/models/refresh`；TeleAgent 令牌导入也改为自动刷新目录。
+  此前只有 API 没有 UI，所以路由器上看不到入口。
+- 路由器两段 CodeArts（CN/Intl）都加上 `"checkin.claim_enabled" = "true"`，重启后 4 个
+  CodeArts 账号全部自动建立每日计划（日志 `daily check-in schedule created ... kind="codearts"`）。
+- 0.2.23 已部署，`/admin/static/app.js` 中 `qwenwork` 与子页签可见。
+
+补充（额度）：QwenWork 额度来自 `GET /api/v1/adapter/user/balance`（`data.balance`，
+钱包合计 credits，实测 2551.4273，`freeze_credit` 0），`total` 保持 null、不估算；
+`capabilities.quota` 改为 true，`quota_with_context` 先续期再读。本地实例导入后
+`/admin/api/quotas/refresh` 返回 `known / credits / 2551.4273`，已实测通过。

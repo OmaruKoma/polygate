@@ -92,6 +92,19 @@
       cnLoginOnly: true,
       regionHint: "TeleAgent 只有 agent.teleai.com.cn 一个部署，站点固定为 CN。",
     },
+    qwenwork: {
+      label: "QwenWork",
+      authPath: "qwenwork",
+      siteNote:
+        "QwenWork（千问办公）没有浏览器授权入口：登录态是桌面客户端 auth-v2.dat 里的 OAuth access/refresh 令牌对（access 约 7 天、refresh 约 25 天）。PolyGate 只保存这对令牌，过期续期在网关内存中完成，不接触账号密码，也不生成设备身份。",
+      startLabel: "导入 OAuth 令牌",
+      successToast: "QwenWork 账号已导入",
+      supportsCheckin: false,
+      oauthPairImport: true,
+      sessionPath: "qwenwork",
+      cnLoginOnly: true,
+      regionHint: "QwenWork 只有 qwenwork.cn 一个部署，站点固定为 CN。",
+    },
     officeace: {
       label: "OfficeAce",
       authPath: "officeace",
@@ -651,6 +664,12 @@
              <label>installId（可选）<input id="flow-ta-install" spellcheck="false" placeholder="device-meta.json 的 installId"></label>
              <p class="hint">令牌在 <code>~/.local/share/TeleAgent/users/v1_public_*/app-auth/token.json</code>（v10 加密），可用 tools/teleagent-extract.cmd 一键导出。上游实测不校验设备标识，但客户端会携带，建议一并导入。</p>`
           : ""}
+        ${provider.oauthPairImport
+          ? `<label>access token<textarea id="flow-access-token" rows="2" spellcheck="false" placeholder="eyJhbGciOi..."></textarea></label>
+             <label>refresh token<input id="flow-refresh-token" spellcheck="false" autocomplete="off" placeholder="ory_rt_..."></label>
+             <label>到期时间（可选）<input id="flow-expires-at" spellcheck="false" placeholder="2026-12-06T07:14:47.365Z 或 Unix 秒"></label>
+             <p class="hint">令牌在 <code>%APPDATA%/QwenWorkCN/auth-v2.dat</code>（v10 加密），可用 tools/qwenwork-extract.cmd 一键导出。refresh token 过期后需在客户端重新登录再导入。</p>`
+          : ""}
         ${provider.needsDeviceIds
           ? `<label>machineId（32 位十六进制）<input id="flow-machine" maxlength="32" spellcheck="false" placeholder="与登录浏览器一致的 machineId"></label>
              <label>deviceId（32 位十六进制）<input id="flow-device" maxlength="32" spellcheck="false" placeholder="与登录浏览器一致的 deviceId"></label>
@@ -764,6 +783,7 @@
           name: name || null,
         }),
       });
+      await refreshModelsQuietly();
       toast(`${provider.successToast}${importedSessionSummary(result)}`, "ok");
       closeModal();
       renderRoute();
@@ -772,9 +792,67 @@
     }
   }
 
+  async function importOAuthPair(modal, provider) {
+    const status = $("#flow-status", modal);
+    const accessToken = $("#flow-access-token", modal).value.trim();
+    const refreshToken = $("#flow-refresh-token", modal).value.trim();
+    const expiresRaw = $("#flow-expires-at", modal).value.trim();
+    const name = $("#flow-name", modal).value.trim();
+    if (!accessToken || /\s/.test(accessToken)) {
+      status.textContent = "access token 格式不对：应为一整行 JWT，不含空格。";
+      return;
+    }
+    if (!refreshToken || /\s/.test(refreshToken)) {
+      status.textContent = "refresh token 格式不对：应为一整行，不含空格。";
+      return;
+    }
+    let expiresAt = 0;
+    if (expiresRaw) {
+      if (/^\d+$/.test(expiresRaw)) {
+        expiresAt = Number(expiresRaw);
+      } else {
+        const millis = Date.parse(expiresRaw);
+        if (!Number.isFinite(millis)) {
+          status.textContent = "到期时间无法解析：填 ISO 时间或 Unix 秒，也可以留空。";
+          return;
+        }
+        expiresAt = Math.floor(millis / 1000);
+      }
+    }
+    status.textContent = `正在向 ${provider.label} 校验令牌…`;
+    try {
+      const result = await api(`/admin/api/auth/${provider.sessionPath}/session`, {
+        method: "POST",
+        body: JSON.stringify({
+          access_token: accessToken,
+          refresh_token: refreshToken,
+          expires_at: expiresAt || null,
+          name: name || null,
+        }),
+      });
+      await refreshModelsQuietly();
+      toast(`${provider.successToast}${importedSessionSummary(result)}`, "ok");
+      closeModal();
+      renderRoute();
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  }
+
+  async function refreshModelsQuietly() {
+    try {
+      await api("/admin/api/models/refresh", { method: "POST" });
+    } catch (_) {
+      // The models page has its own refresh button; import already succeeded.
+    }
+  }
+
   async function startAuthFlow(modal) {
     const provider = modal.provider || PROVIDERS[state.provider] || PROVIDERS.codearts;
     const status = $("#flow-status", modal);
+    if (provider.oauthPairImport) {
+      return importOAuthPair(modal, provider);
+    }
     if (provider.cookieImport) {
       return importCookieLogin(modal, provider);
     }

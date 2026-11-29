@@ -210,6 +210,31 @@
 - **状态**：`experimental` —— 授权探测、模型目录、对话（流式/非流式）、额度、签到均已用
   真实账号实测；工具调用按 OpenAI 协议透传，未用真实账号验证。
 
+## 6.7 QwenWork（千问办公，CN）
+
+- **证据**：`docs/QWENWORK_MIGRATION.md`，来自桌面端 2.3.3 的 Electron 产物与
+  `auth-v2.dat`（safeStorage v10 + DPAPI）解密（2026-11-29），并已用真实账号端到端实测。
+- **鉴权**：OAuth（realm `qwenwork.cn`，client `qwenwork-desktop-app`）。导入
+  `auth-v2.dat` 里的 access JWT（约 7 天）与 `ory_rt_…` refresh（约 25 天）；
+  访问令牌过期时网关用 `POST https://qwenwork.cn/oauth2/token`（refresh grant）在内存中续期，
+  但只有重新导入才会把新令牌写回数据库。
+- **换票**：推理不用 OAuth 令牌。`POST https://gateway.qwenwork.cn/api/desktop-sessions`
+  （Bearer，body `{}`）返回 201 与短时 `access_token` + `base_url`（实测
+  `https://api9.qwenwork.cn`，`expires_at_ms` 约 40 分钟～2 小时）；网关按凭据指纹缓存，
+  到期前 5 分钟重换。
+- **模型**：`GET /api/desktop/chat-modes`（唯一目录，MaaS 主机无 `/v1/models`）。每条声明
+  `format`（`anthropic/messages` 或 `openai/chat-completions`）、`max_input_tokens`
+  （前沿模型 1M）、`is_vl` 与中英显示名。实测 14 个可用模型。对话按 `format` 选择
+  Anthropic `/v1/messages` 或 OpenAI `/v1/chat/completions`。
+- **对话**：两种方言都支持思维链（Anthropic `thinking` / OpenAI `reasoning_content`）、
+  工具调用与 SSE；`max_tokens` 在 Anthropic 方言下必填，缺省 4096。
+- **额度**：`GET /api/v1/adapter/user/balance`（Bearer）的 `data.balance`
+  （钱包合计，实测 2551.4273 credits）→ `remaining`，单位 credits；上游不报总额，
+  `total` 保持 `null`，未知不写 0。
+- **不支持**：视觉（目录 `is_vl` 已展示，图片转发未实测）、原生会话、取消、签到。
+- **状态**：`experimental` —— 授权探测、模型目录、两种方言的对话（流式/非流式）与工具调用
+  均已用真实账号实测（2026-11-29）；额度与视觉未验证。
+
 ## 7. 明确排除
 
 - **ZCode（Z.AI / BigModel）**：见 §6；不实现任何能力，不因 Coding2API 支持而重新加入。
@@ -236,16 +261,17 @@
 | Provider | 模型推理 | SSE | Tools | 原生会话恢复 | 额度 | Agent Task | 当前状态 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | CodeArts CN | 已实现（M13-B；Live Verified） | 已实现 | 已实现 | Unsupported（`chat_id` 仅缓存亲和） | 已实现（积分；未知保留） | Unsupported | experimental（Chat/额度/签到已实测；签到按 `USER_LOGIN` 活动动态取 id） |
-| Qoder CN | 已实现（COSY 签名；Live Verified） | 已实现（信封 SSE；Live Verified） | 已实现（tool_calls；Live Verified） | Unsupported（无 upstream session / 取消接口） | 已实现（积分；Live Verified） | 已实现（campaign；管理员手工触发，Live Verified） | experimental（授权/模型/额度/Chat/SSE/工具/签到均已 Live Verified；签到由管理台点按触发，无自动排程） |
+| Qoder CN | 已实现（COSY 签名；Live Verified） | 已实现（信封 SSE；Live Verified） | 已实现（tool_calls；Live Verified） | Unsupported（无 upstream session / 取消接口） | 已实现（积分；Live Verified） | 已实现（campaign；管理员手工触发，Live Verified） | experimental（授权/模型/额度/Chat/SSE/工具/签到均已 Live Verified；签到开启后每日自动执行，亦可管理台手动触发） |
 | Qoder Intl | 计划 | 计划 | 计划 | 计划 | 已实现（未实测） | 已实现（campaign；需运维提供 runtime-info 设备身份） | experimental（签到已在真实账号上确认出现 100 credits 活动） |
 | TRAE CN | 已实现（M14-D；MockVerified） | 已实现（MockVerified） | 已实现（MockVerified） | Unsupported（无 upstream session） | 已实现（credits；M14-E，MockVerified） | Unsupported | experimental（授权/刷新/额度/签到均 MockVerified；无真实账号） |
 | TRAE Intl | 已实现（M14-D；MockVerified） | 已实现（MockVerified） | 已实现（MockVerified） | Unsupported | 已实现（订阅计划，数值 Unknown；M14-E） | Unsupported | unavailable（无真实账号；OAuth 主机未验证，登录/签到 Unsupported） |
-| WorkBuddy CN | 已实现（M14-B；模型发现 + Chat/SSE Live Verified 2026-10-30） | 已实现（真实账号发现 15 个模型） | 已实现（Chat 非流式与 SSE 均已实测；工具调用 MockVerified） | Unsupported（无 upstream session） | 已实现（credits；M14-C，MockVerified，未点刷新实测） | Unsupported（growth/checkin 不是 Agent Task API） | experimental（授权/模型/Chat 已 Live Verified；签到由管理台手工触发成功，+100 credits，无自动排程） |
+| WorkBuddy CN | 已实现（M14-B；模型发现 + Chat/SSE Live Verified 2026-10-30） | 已实现（真实账号发现 15 个模型） | 已实现（Chat 非流式与 SSE 均已实测；工具调用 MockVerified） | Unsupported（无 upstream session） | 已实现（credits；M14-C，MockVerified，未点刷新实测） | Unsupported（growth/checkin 不是 Agent Task API） | experimental（授权/模型/Chat 已 Live Verified；签到开启后每日自动执行，+100 credits） |
 | WorkBuddy Intl | 已实现（MockVerified） | 已实现（MockVerified） | 已实现（MockVerified） | Unsupported | 已实现（credits；M14-C，MockVerified） | Unsupported | unavailable（首条 system/会话头未适配；签到 Unsupported） |
 | Loomy CN | 已实现（会话导入；模型发现/Chat/SSE/额度 Live Verified 2026-10-30） | 已实现（真实账号 10 个 chat 模型） | 已实现（Live Verified；工具调用未实测） | Unsupported（无原生会话） | 已实现（credits；Live Verified） | Unsupported（不做签到/领奖） | experimental（Chat/SSE/额度已实测；无 refresh，14 天需重导） |
 | OfficeAce CN | 已实现（M17；华为云 PKCE + DPoP 轮询） | 已实现（MockVerified） | 已实现（OpenAI 协议；MockVerified） | Unsupported（无原生会话） | 已实现（officeace_points 主账；MockVerified） | 已实现（每日 bonus claim；默认关闭，MockVerified） | experimental（无真实账号；V11/V4 签名已按参考向量逐字节比对） |
 | Doubao CN | 已实现（补丁流解析；Live Verified 2026-11-13） | 已实现（Live Verified；**豆包工作 5 个第三方模型为实验性**） | Unsupported（无 tool surface） | Unsupported（无原生会话） | 已实现（订阅汇总；免费账号 unknown，不写 0） | Unsupported | experimental（Chat/三档/思维链/额度已用真实登录态实测；豆包工作模型为实验性，依赖账号菜单下发 key；图片与工具不支持；设备身份必须导入） |
 | TeleAgent CN | 已实现（真实上游 Live Verified 2026-11-19） | 已实现（Live Verified） | 已实现（OpenAI 透传；工具调用未实测） | Unsupported（无原生会话） | 已实现（credits；Live Verified，无总额字段） | 已实现（福利社每日签到；Live Verified） | experimental（令牌导入 + 两段 HMAC 签名；Chat/SSE/模型/额度/签到均已用真实账号实测；JWT 7 天需重导） |
+| QwenWork CN | 已实现（Anthropic + OpenAI 双方言；Live Verified 2026-11-29） | 已实现（Live Verified） | 已实现（两种方言均 Live Verified） | Unsupported（无原生会话） | 已实现（credits；Live Verified） | Unsupported（未实现签到） | experimental（OAuth 导入 + MaaS 换票；Chat/SSE/模型/工具/额度已用真实账号实测；refresh 约 25 天需重导） |
 | CodeBuddy CN | 已移除 | 已移除 | 已移除 | 已移除 | 已移除 | 已移除 | excluded |
 | CodeBuddy Intl | 已移除 | 已移除 | 已移除 | 已移除 | 已移除 | 已移除 | excluded |
 
@@ -519,8 +545,8 @@ Coding2API 的适配行为：
 > `kind = "workbuddy" region = "cn"`，否则管理台会创建出“未注册 Provider”的账号，
 > 额度/签到按钮返回 `provider is not registered`。启用后启动时发现 15 个模型，
 > `POST /v1/chat/completions`（`workbuddy-cn::<model>`）非流式与 SSE 均返回 200 并带正确 content。
-> 额度刷新未由自动化触发，仍按 MockVerified 记录；CN 签到已由管理员在管理台手工触发成功
-> （上游回执 +100 credits），没有自动排程。
+> 额度刷新未由自动化触发，仍按 MockVerified 记录；CN 签到开启 `checkin.claim_enabled` 后由后台每日自动领取
+> （上游回执 +100 credits），管理台仍可手动触发。
 > 表格中“源码”表示参考实现的协议依据，“已实现”表示 PolyGate 的 Rust 适配器；
 > 两者都不等于真实上游可用。诚实头能否通过上游校验仍未验证，见
 > `docs/WORKBUDDY_MIGRATION.md` §14 与 `PROGRESS.md` §36.5。

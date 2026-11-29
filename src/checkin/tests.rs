@@ -1161,3 +1161,54 @@ async fn a_failed_refresh_does_not_block_the_checkin() {
     assert_eq!(refresh.calls(), 1);
     assert_eq!(fixture.executor.checkin_calls(), 1);
 }
+
+#[tokio::test]
+async fn enabled_providers_get_one_daily_schedule_without_a_click() {
+    let executor = Arc::new(MockCheckinExecutor::support_only([ProviderKind::Teleagent]));
+    let fixture = Fixture::memory_with(Arc::clone(&executor)).await;
+    // 00:10 on 2026-10-29 in Asia/Shanghai.
+    fixture.clock.set(at(2026, 10, 28, 16, 10));
+    let account = fixture
+        .create(ProviderKind::Teleagent, Region::Cn, "auto")
+        .await;
+    fixture
+        .create(ProviderKind::Codearts, Region::Cn, "not-opted-in")
+        .await;
+
+    let service = fixture
+        .service
+        .clone()
+        .with_default_schedules(vec![(ProviderKind::Teleagent, Region::Cn)]);
+    let results = service.run_due().await.expect("run due");
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(executor.checkin_calls(), 1);
+
+    let schedule = service
+        .schedule(&account.id)
+        .await
+        .expect("schedule")
+        .expect("created");
+    assert!(schedule.policy.enabled);
+    assert_eq!(schedule.policy.timezone, "Asia/Shanghai");
+    assert_eq!(schedule.policy.local_time, "00:05");
+
+    // Same day again: no second run and no duplicate schedule.
+    let again = service.run_due().await.expect("second tick");
+    assert!(again.is_empty(), "{again:?}");
+    assert_eq!(executor.checkin_calls(), 1);
+
+    // A schedule the operator disabled is never recreated.
+    service
+        .set_schedule_enabled(&account.id, false)
+        .await
+        .expect("disable");
+    let disabled = service.run_due().await.expect("third tick");
+    assert!(disabled.is_empty());
+
+    let stored = service
+        .schedule(&account.id)
+        .await
+        .expect("schedule")
+        .expect("still there");
+    assert!(!stored.policy.enabled);
+}

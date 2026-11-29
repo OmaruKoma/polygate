@@ -42,7 +42,7 @@ use crate::providers::qoder::provider::QoderProvider;
 use crate::providers::{
     ClientHeaders, CodeArtsHttp, CodeArtsProvider, DoubaoProvider, LoomyProvider, MockConfig,
     MockProvider, MockReply, MockToolCall, OfficeAceProvider, ProviderKey, ProviderRegistry,
-    TeleagentProvider, TraeProvider, UpstreamModel, WorkbuddyProvider,
+    QwenworkProvider, TeleagentProvider, TraeProvider, UpstreamModel, WorkbuddyProvider,
 };
 use crate::quota::QuotaSnapshot;
 use crate::security::SecretBox;
@@ -116,6 +116,18 @@ impl Gateway {
         // Mock + real check-in executors. CodeArts is registered only when its
         // provider is enabled; mock accounts remain mock-only.
         let executor = build_checkin_executor(&config)?;
+        // `checkin.claim_enabled = true` is the opt-in for automated claims;
+        // accounts of those providers get a daily schedule without a click.
+        let auto_checkin: Vec<(ProviderKind, Region)> = config
+            .providers
+            .iter()
+            .filter(|provider| provider.enabled)
+            .filter(|provider| {
+                option(provider, "checkin.claim_enabled")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+            })
+            .map(|provider| (provider.kind, provider.region))
+            .collect();
         let checkin = CheckinService::new(
             (*storage).clone(),
             accounts.clone(),
@@ -129,7 +141,8 @@ impl Gateway {
         .with_auth_refresh(Arc::new(LiveAuthRefresh::new(
             accounts.clone(),
             Arc::clone(&registry),
-        )));
+        )))
+        .with_default_schedules(auto_checkin);
         let checkin_scheduler = CheckinScheduler::new(checkin.clone());
         // Discovery uses the first available account per provider. Providers
         // without a usable account contribute no models (never a fake list).
@@ -477,6 +490,31 @@ fn build_registry(
                         .unwrap_or_default(),
                 );
                 registry.register(Arc::new(teleagent))?;
+            }
+            ProviderKind::Qwenwork => {
+                // One deployment; the OAuth realm is CN-only.
+                if !crate::providers::qwenwork::region::supported(provider.region) {
+                    return Err(GatewayError::config(
+                        "provider qwenwork has only one deployment; use region = \"cn\"",
+                    ));
+                }
+                let client = provider_http_client();
+                let qwenwork = match provider.base_url.as_deref() {
+                    Some(base) => QwenworkProvider::with_base(
+                        provider.provider_id(),
+                        provider.region,
+                        provider.verification(),
+                        client,
+                        base,
+                    ),
+                    None => QwenworkProvider::new(
+                        provider.provider_id(),
+                        provider.region,
+                        provider.verification(),
+                        client,
+                    ),
+                };
+                registry.register(Arc::new(qwenwork))?;
             }
             ProviderKind::Workbuddy => {
                 let client = provider_http_client();

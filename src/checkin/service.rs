@@ -12,6 +12,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{Duration, NaiveDate};
 use chrono_tz::Tz;
@@ -21,6 +22,7 @@ use tracing::warn;
 
 use crate::account_service::AccountService;
 use crate::accounts::{Account, AuthStatus, Credential};
+use crate::config::{ProviderKind, Region};
 use crate::error::{redact_secrets, GatewayError};
 use crate::storage::{RunClaim, Storage};
 
@@ -34,6 +36,12 @@ use super::{
 };
 
 const SUMMARY_MAX_CHARS: usize = 512;
+/// Local time of an automatically created daily schedule.
+const DEFAULT_AUTO_LOCAL_TIME: &str = "00:05";
+/// Spread automatic runs over this many seconds, stable per account and day.
+const DEFAULT_AUTO_JITTER_SECS: u64 = 300;
+/// Re-scan for accounts without a schedule at most this often.
+const ENSURE_INTERVAL: StdDuration = StdDuration::from_secs(3600);
 
 #[derive(Clone)]
 pub struct CheckinService {
@@ -44,6 +52,9 @@ pub struct CheckinService {
     auth_refresh: Arc<dyn AuthRefreshHook>,
     clock: Arc<dyn Clock>,
     lease: Duration,
+    /// Providers whose accounts get a default daily schedule automatically.
+    defaults: Vec<(ProviderKind, Region)>,
+    ensure_at: Arc<std::sync::Mutex<Option<Instant>>>,
 }
 
 impl CheckinService {
@@ -61,7 +72,18 @@ impl CheckinService {
             auth_refresh: Arc::new(NoopAuthRefresh),
             clock: Arc::new(SystemClock),
             lease: Duration::seconds(DEFAULT_LEASE_SECS),
+            defaults: Vec::new(),
+            ensure_at: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Give every account of these providers a daily schedule unless one
+    /// already exists (a schedule the operator disabled is left alone). This is
+    /// the `checkin.claim_enabled = true` opt-in: the claim stays off until the
+    /// operator asks for it, and then it runs once a day without a click.
+    pub fn with_default_schedules(mut self, providers: Vec<(ProviderKind, Region)>) -> Self {
+        self.defaults = providers;
+        self
     }
 
     /// Freshen an expiring credential before the executor runs. OfficeAce
@@ -228,10 +250,55 @@ impl CheckinService {
         self.storage.checkin().delete_schedule(account_id).await
     }
 
+    /// Create the default daily schedule for any eligible account that does not
+    /// have one yet. Throttled in memory, so a one-minute tick does not scan the
+    /// account table every time.
+    pub async fn ensure_default_schedules(&self) -> Result<(), GatewayError> {
+        if self.defaults.is_empty() {
+            return Ok(());
+        }
+        if let Ok(mut last) = self.ensure_at.lock() {
+            if last.is_some_and(|at| at.elapsed() < ENSURE_INTERVAL) {
+                return Ok(());
+            }
+            *last = Some(Instant::now());
+        }
+        for (kind, region) in &self.defaults {
+            for account in self.accounts.list_by_provider(*kind, *region).await? {
+                if self
+                    .storage
+                    .checkin()
+                    .get_schedule(&account.id)
+                    .await?
+                    .is_some()
+                {
+                    continue;
+                }
+                let policy = CheckinPolicy {
+                    enabled: true,
+                    timezone: default_timezone(*region).to_string(),
+                    local_time: DEFAULT_AUTO_LOCAL_TIME.to_string(),
+                    jitter_secs: DEFAULT_AUTO_JITTER_SECS,
+                    ..CheckinPolicy::default()
+                };
+                self.set_schedule(&account.id, policy).await?;
+                tracing::info!(
+                    account = %account.id,
+                    kind = kind.as_str(),
+                    "daily check-in schedule created"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Execute every schedule that is currently inside its occurrence + catch-up
     /// window. Safe to call from multiple schedulers: the database claim decides
     /// who actually runs each account.
     pub async fn run_due(&self) -> Result<Vec<CheckinResult>, GatewayError> {
+        if let Err(error) = self.ensure_default_schedules().await {
+            error.log("checkin_schedule");
+        }
         let now = self.clock.now();
         let mut due: Vec<(Account, NaiveDate, Tz, u32)> = Vec::new();
         for schedule in self.storage.checkin().list_schedules().await? {

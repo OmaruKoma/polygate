@@ -851,3 +851,112 @@ pub async fn persist_teleagent_session(
         .await?;
     Ok(account)
 }
+
+/// Persist an imported QwenWork OAuth pair (`auth-v2.dat` after DPAPI unlock).
+///
+/// Identity is the refresh token hash: it survives access-token rotation, so
+/// re-importing a refreshed pair updates the same account. The provider also
+/// refreshes in memory when an access token expires, but only an import makes
+/// the new pair durable.
+pub async fn persist_qwenwork_session(
+    state: &AdminState,
+    access_token: String,
+    refresh_token: String,
+    expires_at: i64,
+    requested_name: Option<&str>,
+) -> Result<Account, GatewayError> {
+    let secret = crate::accounts::Credential::from_value(json!({
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "expires_at": expires_at,
+    }));
+    let parsed = crate::providers::qwenwork::QwenworkCredential::from_credential(&secret)?;
+    let expires_at = if expires_at > 0 {
+        expires_at
+    } else {
+        parsed.jwt_expiry().unwrap_or(0)
+    };
+    let external_id = format!("qwenwork:cn:{}", parsed.identity_fingerprint());
+    let requested_name = requested_name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(64).collect::<String>())
+        .unwrap_or_else(|| {
+            let tail = parsed.identity_fingerprint();
+            let tail: String = tail
+                .chars()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("QwenWork {tail}")
+        });
+    let metadata = json!({
+        "realm": "cn",
+        "auth_source": "oauth-import",
+        "expires_at": expires_at,
+    });
+
+    if let Some(existing) = state
+        .accounts
+        .find_by_external(ProviderKind::Qwenwork, Region::Cn, &external_id)
+        .await?
+    {
+        match state
+            .accounts
+            .credentials()
+            .status(&existing.id)
+            .await?
+            .and_then(|status| status.revision)
+        {
+            Some(revision) => {
+                state
+                    .accounts
+                    .credentials()
+                    .update(&existing.id, &secret, revision)
+                    .await?;
+            }
+            None => {
+                state
+                    .accounts
+                    .credentials()
+                    .save(&existing.id, &secret)
+                    .await?;
+            }
+        }
+        let updated = state
+            .accounts
+            .update(
+                &existing.id,
+                AccountUpdate {
+                    name: Some(requested_name),
+                    metadata: Some(metadata),
+                    ..AccountUpdate::default()
+                },
+            )
+            .await?;
+        state
+            .accounts
+            .record_auth_status(&existing.id, crate::accounts::AuthStatus::Valid, None)
+            .await?;
+        return Ok(updated);
+    }
+
+    let mut request = CreateAccount::new(
+        ProviderKind::Qwenwork,
+        Region::Cn,
+        requested_name,
+        Some(secret.to_json().clone()),
+    );
+    request.provider = "qwenwork-cn".to_string();
+    request.external_id = Some(external_id);
+    request.metadata = metadata;
+    let account = state.accounts.create(request).await?;
+    state
+        .accounts
+        .record_auth_status(&account.id, crate::accounts::AuthStatus::Valid, None)
+        .await?;
+    Ok(account)
+}

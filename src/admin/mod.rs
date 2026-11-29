@@ -345,6 +345,10 @@ pub fn router(state: AdminState) -> Router {
             post(api::import_teleagent_session),
         )
         .route(
+            "/admin/api/auth/qwenwork/session",
+            post(api::import_qwenwork_session),
+        )
+        .route(
             "/admin/api/auth/codearts/start",
             post(api::start_codearts_auth),
         )

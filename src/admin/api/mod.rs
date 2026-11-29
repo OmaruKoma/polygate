@@ -1757,3 +1757,78 @@ pub async fn import_teleagent_session(
         Err(error) => json_error(&error),
     }
 }
+
+// ---------------------------------------------------------------------------
+// QwenWork session import
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct QwenworkSessionRequest {
+    /// OAuth access token (JWT) from `auth-v2.dat`.
+    pub access_token: String,
+    /// `ory_rt_…` refresh token from the same file.
+    pub refresh_token: String,
+    /// Unix seconds; derived from the JWT `exp` when omitted.
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Import a QwenWork OAuth pair and probe it before storing anything.
+///
+/// The probe is `GET /api/desktop/chat-modes`: read-only, so a rejected pair is
+/// never written to the database. The access token is refreshed first when the
+/// stored expiry says it is dead.
+pub async fn import_qwenwork_session(
+    State(state): State<AdminState>,
+    Json(request): Json<QwenworkSessionRequest>,
+) -> Response {
+    let access_token = request.access_token.trim().to_string();
+    let refresh_token = request.refresh_token.trim().to_string();
+    if access_token.is_empty() || refresh_token.is_empty() {
+        return json_error(&GatewayError::bad_request(
+            "paste both the access token and the refresh token from auth-v2.dat",
+        ));
+    }
+    let key = ProviderKey::new(ProviderKind::Qwenwork, Region::Cn);
+    let Some(provider) = state.registry.get(&key) else {
+        return json_error(&GatewayError::new(
+            ErrorKind::NoCapacity,
+            "provider qwenwork is not enabled in the configuration; add a [[providers]] block with kind = \"qwenwork\" and restart",
+        ));
+    };
+    let candidate = crate::accounts::Credential::from_value(json!({
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "expires_at": request.expires_at.unwrap_or(0),
+    }));
+    let models = match provider.list_models(&candidate).await {
+        Ok(models) if !models.is_empty() => models,
+        Ok(_) => {
+            return json_error(&GatewayError::new(
+                ErrorKind::NoCapacity,
+                "QwenWork returned an empty model catalogue for these tokens",
+            ))
+        }
+        Err(error) => return json_error(&error),
+    };
+    match account::persist_qwenwork_session(
+        &state,
+        access_token,
+        refresh_token,
+        request.expires_at.unwrap_or(0),
+        request.name.as_deref(),
+    )
+    .await
+    {
+        Ok(account) => json_ok(json!({
+            "account_id": account.id,
+            "name": account.name,
+            "external_id": account.external_id,
+            "models": models.len(),
+            "restart_required": false,
+        })),
+        Err(error) => json_error(&error),
+    }
+}

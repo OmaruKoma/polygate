@@ -109,6 +109,7 @@ SQLite 持久化、账号调度、模型别名、请求日志与签到管理。�
 | OfficeAce（华为 AgentArts） | CN | 华为云授权（PKCE + DPoP + STS） | **LiveVerified** |
 | Doubao（字节，含豆包工作） | CN | 导入桌面端登录态 + 设备三件套（device_id / web_id / fp） | experimental（**豆包工作 5 个第三方模型为实验性**） |
 | TeleAgent（中国电信星辰） | CN | 导入桌面端令牌（tenant:JWT）+ 设备标识 | experimental（Chat/SSE/模型/额度/签到已用真实账号实测） |
+| QwenWork（千问办公） | CN | 导入桌面端 OAuth 对（access + refresh） | experimental（Chat/SSE/模型/工具调用已用真实账号实测） |
 | TRAE（字节） | CN | 登录态 | MockVerified（无真实账号） |
 | Mock | — | 无 | 仅测试与本地演示 |
 
@@ -116,14 +117,16 @@ SQLite 持久化、账号调度、模型别名、请求日志与签到管理。�
 
 | 已用真实账号确认的项 | Provider |
 | --- | --- |
-| 授权 | CodeArts CN/Intl、Qoder CN/Intl、WorkBuddy CN/Intl、Loomy、OfficeAce、Doubao、TeleAgent |
-| 模型目录 | CodeArts CN（10）/Intl（2）、Qoder CN/Intl（11/15）、WorkBuddy CN/Intl（15/23）、Loomy（10）、OfficeAce（24）、Doubao（3 档对话 + 5 个工作模型，工作模型实验性）、TeleAgent（3） |
-| 对话（网关日志 200） | CodeArts CN、WorkBuddy CN（含 SSE）、Loomy、Doubao CN、TeleAgent CN（含 SSE） |
-| 额度 | CodeArts CN、Qoder CN、Loomy、OfficeAce、Doubao CN（免费账号为 unknown，不写 0）、TeleAgent CN |
-| 签到（管理台手工触发） | Qoder CN/Intl（+100 credits）、WorkBuddy CN（+100 credits）、TeleAgent CN（每日 100 积分） |
+| 授权 | CodeArts CN/Intl、Qoder CN/Intl、WorkBuddy CN/Intl、Loomy、OfficeAce、Doubao、TeleAgent、QwenWork |
+| 模型目录 | CodeArts CN（10）/Intl（2）、Qoder CN/Intl（11/15）、WorkBuddy CN/Intl（15/23）、Loomy（10）、OfficeAce（24）、Doubao（3 档对话 + 5 个工作模型，工作模型实验性）、TeleAgent（3）、QwenWork（14） |
+| 对话（网关日志 200） | CodeArts CN、WorkBuddy CN（含 SSE）、Loomy、Doubao CN、TeleAgent CN（含 SSE）、QwenWork CN（两种方言，含 SSE 与工具调用） |
+| 额度 | CodeArts CN、Qoder CN、Loomy、OfficeAce、Doubao CN（免费账号为 unknown，不写 0）、TeleAgent CN、QwenWork CN（credits，无总额字段） |
+| 签到（每日自动 + 管理台手动） | CodeArts CN、Qoder CN/Intl（+100 credits）、WorkBuddy CN（+100 credits）、TeleAgent CN（每日 100 积分） |
 
-签到没有自动排程：都由管理员在控制台对指定账号点按触发，表中 +100 credits 是当次上游回执；
-网关不会自行安排每日领取。
+签到默认不执行：provider 选项 `checkin.claim_enabled = "true"` 是显式授权，开启后网关为这些
+Provider 的每个账号建立每日计划（Asia/Shanghai 00:05 起、每个账号每天最多 5 分钟抖动、1 小时补跑），
+由后台调度自动领取；关闭后只做只读探测。管理台仍可随时手动触发单个账号。
+表中 +100 credits 是上游回执。
 
 CodeArts Intl 只暴露 `GLM-5.1`、`GLM-5.2` 两个模型（CN 同账号有 10 个），对话与 SSE 均已实测；
 签到被上游额度策略拒绝（`TM.00001005`），额度接口不返回 credit 总量，属于账号权益问题，
@@ -418,6 +421,7 @@ verification = "verified"          # 控制台徽标：verified / experimental /
 
 | 文档 | 内容 |
 | --- | --- |
+| [`docs/TUTORIAL.md`](docs/TUTORIAL.md) | **详细教程**：部署、接入各 Provider、别名、签到、排障 |
 | [`docs/API.md`](docs/API.md) | 三种 API 的请求 / 响应 / SSE / 错误格式与示例 |
 | [`docs/ROUTING.md`](docs/ROUTING.md) | 模型别名、能力校验、账号调度与故障切换规则 |
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Linux 构建、systemd、Docker、反代、备份、升级 |
@@ -426,6 +430,7 @@ verification = "verified"          # 控制台徽标：verified / experimental /
 | [`docs/WEB_ADMIN.md`](docs/WEB_ADMIN.md) | 管理台使用说明 |
 | [`docs/LOOMY_MIGRATION.md`](docs/LOOMY_MIGRATION.md) | Loomy 接入：会话导入、协议头、能力与限制 |
 | [`docs/OFFICEACE_MIGRATION.md`](docs/OFFICEACE_MIGRATION.md) | OfficeAce 接入：双签名、积分签到、云端授权 |
+| [`docs/QWENWORK_MIGRATION.md`](docs/QWENWORK_MIGRATION.md) | QwenWork 接入：OAuth 导入、MaaS 换票、双方言推理 |
 | [`PROGRESS.md`](PROGRESS.md) | 里程碑、实测结果、未完成项与已知问题 |
 | [`AGENTS.md`](AGENTS.md) | 开发规范与安全红线 |
 
@@ -433,7 +438,7 @@ verification = "verified"          # 控制台徽标：verified / experimental /
 
 ```bash
 cargo build
-cargo test                                        # 746 passed
+cargo test                                        # 901 passed
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
