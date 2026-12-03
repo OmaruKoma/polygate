@@ -124,3 +124,13 @@
   浏览器机器的 `127.0.0.1:<authPort>`，且网关 `login.rs` 只是占位（绑端口后即释放），
   没有回调服务。当前仅支持手工 pt_key 导入；若要走浏览器授权，需要 SSH 隧道加
   回调服务器，复杂度高于收益。
+
+## §109 JoyCode 流式终止帧修复（2026-12-03）
+
+- **现象**：客户端报 `upstream stream ended without a terminal event`。
+- **根因**：`JoyCode` 的 `StreamState` 把上游终结帧（空 choices 的 usage 帧或
+  `[DONE]`）解析成 Finish 后直接 `return None`，没有把 Finish 事件交给 SSE
+  转发层，转发层因此认为流缺少终止事件并报错。
+- **修复**：终结帧改为返回 `Some(Ok(Finish))`，随后 `done` 置位结束迭代。
+  实测网关流式以 `finish_reason:"stop"` + `data: [DONE]` 收尾，无错误帧。
+- **版本**：0.2.36，musl 包已部署路由器。

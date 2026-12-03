@@ -238,10 +238,12 @@ impl StreamState {
         loop {
             if let Some(frame) = self.frames.pop_front() {
                 match parse_frame(&frame) {
-                    Ok(Ok(StreamEvent::Finish { .. })) => {
+                    // The terminal frame must reach the relay: swallowing it makes
+                    // the SSE writer report "stream ended without a terminal event".
+                    Ok(Ok(event @ StreamEvent::Finish { .. })) => {
                         self.done = true;
                         self.drain();
-                        return None;
+                        return Some(Ok(event));
                     }
                     Ok(item) => {
                         self.queue.push_back(item);
