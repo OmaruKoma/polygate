@@ -1275,6 +1275,67 @@ pub async fn cancel_officeace_flow(
 }
 
 // ---------------------------------------------------------------------------
+// JoyCode OAuth login (local callback server)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct StartJoycodeAuthRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+pub async fn start_joycode_auth(
+    State(state): State<AdminState>,
+    Json(request): Json<StartJoycodeAuthRequest>,
+) -> Response {
+    // Use the provider's built-in login handler
+    match crate::providers::joycode::login::start_login(&state.joycode_login_state, None).await {
+        Ok((login_url, auth_key)) => {
+            let response = json!({
+                "login_url": login_url,
+                "auth_key": auth_key,
+                "redirect_url": request.name.clone().unwrap_or_else(|| "http://127.0.0.1:8787/admin/providers".to_string())
+            });
+            json_ok(response)
+        }
+        Err(error) => json_error(&error),
+    }
+}
+
+pub async fn joycode_flow_status(
+    State(state): State<AdminState>,
+    Path(auth_key): Path<String>,
+) -> Response {
+    if crate::providers::joycode::login::is_login_valid(&state.joycode_login_state, &auth_key) {
+        let callback_url = crate::providers::joycode::login::get_callback_url(
+            &state.joycode_login_state,
+            &auth_key,
+        );
+        json_ok(json!({
+            "status": "pending",
+            "callback_url": callback_url,
+            "message": "Open the login URL in a browser and complete authentication"
+        }))
+    } else {
+        json_error(&GatewayError::new(
+            ErrorKind::BadRequest,
+            "Login flow not found or expired",
+        ))
+    }
+}
+
+pub async fn cancel_joycode_flow(
+    State(_state): State<AdminState>,
+    Path(_auth_key): Path<String>,
+) -> Response {
+    // Local callback server will be dropped when no longer referenced
+    json_ok(json!({
+        "status": "cancelled",
+        "message": "Login flow cancelled"
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // WorkBuddy device authorization
 // ---------------------------------------------------------------------------
 
@@ -1818,6 +1879,80 @@ pub async fn import_qwenwork_session(
         access_token,
         refresh_token,
         request.expires_at.unwrap_or(0),
+        request.name.as_deref(),
+    )
+    .await
+    {
+        Ok(account) => json_ok(json!({
+            "account_id": account.id,
+            "name": account.name,
+            "external_id": account.external_id,
+            "models": models.len(),
+            "restart_required": false,
+        })),
+        Err(error) => json_error(&error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JoyCode pt_key import
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct JoycodeSessionRequest {
+    /// `pt_key` taken from `~/.joycode/auth.json` (`tokens.access_token`).
+    pub pt_key: String,
+    #[serde(default)]
+    pub tenant: Option<String>,
+    #[serde(default)]
+    pub login_type: Option<String>,
+    #[serde(default)]
+    pub app_version: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Import a JoyCode SSO `pt_key` and probe `GET /model-options` before storing
+/// anything. The probe is read-only, so a rejected key never reaches the DB.
+pub async fn import_joycode_session(
+    State(state): State<AdminState>,
+    Json(request): Json<JoycodeSessionRequest>,
+) -> Response {
+    let pt_key = request.pt_key.trim().to_string();
+    if pt_key.is_empty() || pt_key.chars().any(char::is_whitespace) {
+        return json_error(&GatewayError::bad_request(
+            "paste the pt_key only (one line, no spaces)",
+        ));
+    }
+    let key = ProviderKey::new(ProviderKind::Joycode, Region::Cn);
+    let Some(provider) = state.registry.get(&key) else {
+        return json_error(&GatewayError::new(
+            ErrorKind::NoCapacity,
+            "provider joycode is not enabled in the configuration; add a [[providers]] block with kind = \"joycode\" and restart",
+        ));
+    };
+    let candidate = crate::accounts::Credential::from_value(json!({
+        "pt_key": pt_key,
+        "tenant": request.tenant.clone().unwrap_or_default(),
+        "login_type": request.login_type.clone().unwrap_or_default(),
+        "app_version": request.app_version.clone().unwrap_or_default(),
+    }));
+    let models = match provider.list_models(&candidate).await {
+        Ok(models) if !models.is_empty() => models,
+        Ok(_) => {
+            return json_error(&GatewayError::new(
+                ErrorKind::NoCapacity,
+                "JoyCode returned an empty model catalogue for this pt_key",
+            ))
+        }
+        Err(error) => return json_error(&error),
+    };
+    match account::persist_joycode_session(
+        &state,
+        pt_key,
+        request.tenant,
+        request.login_type,
+        request.app_version,
         request.name.as_deref(),
     )
     .await

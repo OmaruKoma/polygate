@@ -105,6 +105,19 @@
       cnLoginOnly: true,
       regionHint: "QwenWork 只有 qwenwork.cn 一个部署，站点固定为 CN。",
     },
+    joycode: {
+      label: "JoyCode",
+      authPath: "joycode",
+      siteNote:
+        "JoyCode（京东科技）没有浏览器授权入口：登录态是 ~/.joycode/auth.json 里的 pt_key（JD SSO）。PolyGate 只保存这个令牌和租户标识，不接触账号密码，也不生成设备身份。",
+      startLabel: "导入 pt_key",
+      successToast: "JoyCode 账号已导入",
+      supportsCheckin: false,
+      ptKeyImport: true,
+      sessionPath: "joycode",
+      cnLoginOnly: true,
+      regionHint: "JoyCode 只有 joycode-cn 一个部署，站点固定为 CN。",
+    },
     officeace: {
       label: "OfficeAce",
       authPath: "officeace",
@@ -670,6 +683,12 @@
              <label>到期时间（可选）<input id="flow-expires-at" spellcheck="false" placeholder="2026-12-06T07:14:47.365Z 或 Unix 秒"></label>
              <p class="hint">令牌在 <code>%APPDATA%/QwenWorkCN/auth-v2.dat</code>（v10 加密），可用 tools/qwenwork-extract.cmd 一键导出。refresh token 过期后需在客户端重新登录再导入。</p>`
           : ""}
+        ${provider.ptKeyImport
+          ? `<label>pt_key（auth.json 的 tokens.access_token）<textarea id="flow-pt-key" rows="3" spellcheck="false" placeholder="MTc5NjI2...cmJR"></textarea></label>
+             <label>tenant（可选）<input id="flow-tenant" spellcheck="false" autocomplete="off" placeholder="tenant_jd_..."></label>
+             <label>login_type（可选）<input id="flow-login-type" spellcheck="false" autocomplete="off" placeholder="PIN_JD_CLOUD"></label>
+             <p class="hint">在 <code>~/.joycode/auth.json</code> 取 <code>tokens.access_token</code>（与 refresh_token 相同）、<code>tenant</code>、<code>login_type</code>。不填可默认 JD / PIN_JD_CLOUD。</p>`
+          : ""}
         ${provider.needsDeviceIds
           ? `<label>machineId（32 位十六进制）<input id="flow-machine" maxlength="32" spellcheck="false" placeholder="与登录浏览器一致的 machineId"></label>
              <label>deviceId（32 位十六进制）<input id="flow-device" maxlength="32" spellcheck="false" placeholder="与登录浏览器一致的 deviceId"></label>
@@ -839,6 +858,36 @@
     }
   }
 
+  async function importPtKey(modal, provider) {
+    const status = $("#flow-status", modal);
+    const ptKey = $("#flow-pt-key", modal).value.trim();
+    const tenant = $("#flow-tenant", modal).value.trim();
+    const loginType = $("#flow-login-type", modal).value.trim();
+    const name = $("#flow-name", modal).value.trim();
+    if (!ptKey || /\s/.test(ptKey)) {
+      status.textContent = "请粘贴一行 pt_key，不要包含空格。";
+      return;
+    }
+    status.textContent = "正在向 JoyCode 校验 pt_key…";
+    try {
+      const result = await api(`/admin/api/auth/${provider.sessionPath}/session`, {
+        method: "POST",
+        body: JSON.stringify({
+          pt_key: ptKey,
+          tenant: tenant || null,
+          login_type: loginType || null,
+          name: name || null,
+        }),
+      });
+      await refreshModelsQuietly();
+      toast(`${provider.successToast}${importedSessionSummary(result)}`, "ok");
+      closeModal();
+      renderRoute();
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  }
+
   async function refreshModelsQuietly() {
     try {
       await api("/admin/api/models/refresh", { method: "POST" });
@@ -850,6 +899,9 @@
   async function startAuthFlow(modal) {
     const provider = modal.provider || PROVIDERS[state.provider] || PROVIDERS.codearts;
     const status = $("#flow-status", modal);
+    if (provider.ptKeyImport) {
+      return importPtKey(modal, provider);
+    }
     if (provider.oauthPairImport) {
       return importOAuthPair(modal, provider);
     }

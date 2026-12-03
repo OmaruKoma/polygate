@@ -146,6 +146,8 @@ pub struct AdminState {
     pub trae_auth: TraeAuthClient,
     pub trae_flow_locks: FlowLocks,
     pub limiter: LoginLimiter,
+    /// JoyCode OAuth login handler state (local callback server).
+    pub joycode_login_state: Arc<crate::providers::joycode::login::LoginHandlerState>,
     /// In-process scheduler health; the runtime replaces this with its shared
     /// instance so the dashboard reflects real rotation state.
     pub scheduler: Arc<crate::scheduler::Scheduler>,
@@ -247,6 +249,9 @@ impl AdminState {
         let workbuddy_auth =
             WorkbuddyAuthClient::new(http.clone()).with_identity(workbuddy_identity);
         let trae_auth = TraeAuthClient::new(http.clone());
+        let joycode_login_state = Arc::new(
+            crate::providers::joycode::login::LoginHandlerState::new(300),
+        );
         Self {
             storage,
             accounts,
@@ -265,6 +270,7 @@ impl AdminState {
             trae_auth,
             trae_flow_locks: FlowLocks::default(),
             limiter,
+            joycode_login_state,
             scheduler: Arc::new(crate::scheduler::Scheduler::default()),
         }
     }
@@ -349,6 +355,10 @@ pub fn router(state: AdminState) -> Router {
             post(api::import_qwenwork_session),
         )
         .route(
+            "/admin/api/auth/joycode/session",
+            post(api::import_joycode_session),
+        )
+        .route(
             "/admin/api/auth/codearts/start",
             post(api::start_codearts_auth),
         )
@@ -406,6 +416,18 @@ pub fn router(state: AdminState) -> Router {
         .route(
             "/admin/api/auth/trae/{flow_id}/cancel",
             post(api::cancel_trae_flow),
+        )
+        .route(
+            "/admin/api/auth/joycode/start",
+            post(api::start_joycode_auth),
+        )
+        .route(
+            "/admin/api/auth/joycode/{flow_id}",
+            get(api::joycode_flow_status),
+        )
+        .route(
+            "/admin/api/auth/joycode/{flow_id}/cancel",
+            post(api::cancel_joycode_flow),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),

@@ -1,0 +1,117 @@
+
+## §105 WorkBuddy Intl / CodeArts 提速（2026-11-30）
+
+- **连接池**：`runtime::provider_http_client` 与 CodeArts 客户端把空闲连接保留从默认
+  ~90 s 提到 120 s，TCP keepalive 30 s（`pool_idle_timeout` + `tcp_keepalive`）；共享
+  provider 客户端本来就是 10 s 连接超时。
+- **连接级重试**：`WorkbuddyHttp::send` 在 `reqwest::Error::is_connect()`（连接阶段失败，
+  尚未发出任何字节）时立刻重试一次。POST/流式都安全：连接失败意味着上游没收到请求，
+  不会重复一轮对话。覆盖 `get_json` / `post_billing_json` / `post_billing_raw` /
+  `open_stream` / `refresh` 全部发送点。
+- **CodeArts 限额可配**：`limits.max_in_flight` / `limits.max_starts` /
+  `limits.window_secs` / `limits.queue_timeout_secs` / `limits.serialize_session`
+  （`codearts_limit_policy`），默认值仍是上游事实 3 并发 / 60 s 内 3 次启动 / 排队 75 s；
+  路由器未改动，即行为与之前一致。
+- 实测（路由器 0.2.26）：
+  - WorkBuddy Intl 单发 `deepseek-v4.1-flash-sg`：2.0 / 5.7 / 4.9 / 7.1 / 4.7 s（此前
+    12.8 / 10.6 / 87.8 s）。4 路并发两轮：4.2–28.8 s 全 200；8 路并发仍会因跨境链路
+    卡死出现 1 个 504 加 3 个排队 75 s 的 503（账号冷却 + 队列超时），说明瓶颈在
+    Clash 出口链路，网关侧已吸收连接阶段抖动。
+  - 直接 curl `https://www.workbuddy.ai`：8 次里 4 次失败/挂起，TLS 握手最慢 3.3 s。
+  - CodeArts 固定 provider 串发：1.2 / 1.8 / 2.2 s，另一次 44 s（复用已有 upstream 会话
+    仍慢，属上游会话唤醒），4 串发第 4 次会吃到 3 次/60 s 启动窗口。
+- 验证：`cargo test` 901 全绿、`clippy -D warnings`、`fmt --check` 干净；0.2.26 已部署，
+  备份 `/usr/bin/polygate.bak-20261130-retry`。
+- 未做：调整 Clash 分流/节点（需操作者决定）；CodeArts 默认限额未改。
+
+补充（CodeArts 会话墙实测，2026-11-30）：
+- **上游确为硬墙**：临时把 `limits.max_starts` 设为 0、`max_in_flight` 设为 4 后做 8 并发，
+  4 个请求在 0.35–0.6 s 内被上游拒绝：`TM.00001041 并发会话数已达上限(3个)`（映射 HTTP 429
+  `rate_limit_exceeded`）。即每个账号最多 **3 个并发会话**，按会话 TTL（约 60 s）近似等于
+  3 次新会话/60 s；两个 CN 账号 = 6 个并发新会话。验证后已恢复默认配置。
+- **上游会话语义**：`3 次/60 s` 的窗口刚放开时，t=0 那批会话往往还差 1–2 s 才关闭，
+  立刻启动会吃 429（实测 12 并发有 4 个在 61 s 处 429）。
+- **网关改动**：`api::dispatch` 在所有目标都返回 `RateLimited` 且距请求开始不足 40 s 时，
+  清空排除列表并每 3 s 整轮重试（最多等到预算用完），把"窗口边缘的 429"变成等待；
+  无 router 的测试路径不受影响，上限 40 s 防止被真实限流的 Provider 拖住。
+- 实测 0.2.27（默认策略，2 个 CN 账号）：
+  - 12 并发新会话：6 个 1.1–2.1 s，2 个 ~61 s，4 个 ~121 s，**全部 200**（0.2.26 同场景
+    有 4 个 429）。
+  - 紧接上一轮再打 8 并发（上一轮会话仍在 linger）：2 个 ~1 s、4 个 ~27 s、1 个 ~61 s、
+    1 个 429@85.7 s —— 属于上游容量而非网关错误；想彻底消掉尾部只能加账号。
+  - 单一会话串发仍是 1.2–2.2 s；同一 `x-session-id` 复用上游会话，不消耗新启动额度。
+
+## §106 视觉能力验证：TeleAgent 与「混合模型无视觉」确认（2026-12-01）
+
+- **别名（mix）默认无视觉**：别名目标的 `vision` 取自路由行的 `capabilities` 覆盖，
+  缺省为 false（`model_service::RouteCapabilities::effective`），所以 `*-mix` 别名接收图片
+  会报 `does not support vision input`。要放行需在 `model_routes` 给目标写
+  `{"vision": true}`；本次探查用的临时别名已删除。
+- **TeleAgent 实测**（同一账号，七段数码管 PNG，图内容“42”“17”）：
+  - `chat-flash`：**支持**，读出 42/17，附正确的段位推理；已加入
+    `verified_vision(Teleagent, Cn, "chat-flash")`。
+  - `chat-lite`：**支持**，思考链正确读出 42；但推理吃 token，`max_tokens` 需 ≥2k 才有正文；
+    已加入验证列表。
+  - `chat-pro`：上游 20041 `The model is not a VLM`。
+  - `chat-flagship`：上游 400 `messages.content.type 参数非法，取值范围 ['text']`。
+- **Loomy** 目录声明视觉的 9 个模型全部不可用：`qwen3.8-flash` 空响应、`GLM-5.3-Flash` /
+  `auto` / `deepseek-v4-flash-1017` / `seedance-2-*` 120 s 超时（超时还会触发账号冷却）、
+  `DeepSeek-V4.1-Flash` 答“Unknown”。
+- **CodeArts Intl `Qwen3-VL-235B`**：上游要求图片先走缓存上传，内联 data URL 报
+  `cache miss for image at index 0 but data is not provided`。
+- 实测可用视觉模型（红图 64×64，全部回答 Red）：qwenwork 7 个（`qwen3.8-flash` 1.65 s
+  最快）、qoder-cn 4 个、qoder-intl 2 个、workbuddy-cn 5 个、workbuddy-intl `kimi-k3`、
+  officeace-cn 2 个，加上本次的 teleagent 2 个。
+- 0.2.28 已部署（备份 `/usr/bin/polygate.bak-20261201-vision`）；验证：
+  `cargo test` 901 全绿、clippy/fmt 干净；路由器直调
+  `teleagent-cn::chat-flash`（4.5 s）与 `chat-lite` 均返回 “42”。
+
+## §107 事故：0.2.29 部署后服务崩溃并修复（2026-12-03）
+
+- **现象**：procd 显示 crash loop；`polygate --version` 报
+  `cannot execute: required file not found`，日志 `duplicate key 'kind' in table 'providers'`。
+- **根因 1（二进制）**：另一轮部署脚本 `deploy-router.sh` 指向
+  `target/aarch64-unknown-linux-gnu/release/polygate`（13 MB glibc 动态链接），
+  路由器是 musl，缺 `ld-linux-aarch64.so.1` 无法执行。
+- **根因 2（配置）**：同一脚本把 JoyCode 的 5 行片段插到了**每一个** `[[providers]]`
+  之前（共 13 处），造成 `[[providers]]` 连写、`kind` 重复、mock 块被截断的 TOML 错误。
+- **修复**：本地按正则剥离 13 处注入片段，手工补一个合法的 `joycode-cn` provider，
+  `tomllib` 校验 13 个 provider、无重复 id；清理 JoyCode 代码里的 unused/dead-code 让
+  `clippy -D warnings` 通过；版本升到 0.2.29，`cargo zigbuild` musl 静态包部署。
+- **部署**：备份损坏配置 `config.toml.bak-20261203-broken-joycode`、旧二进制
+  `polygate.bak-20261203-pre029`；重启后 `/v1/models` 200（131 个模型），
+  `qwenwork-cn::qwen3.8-flash` 冒烟通过。joycode-cn 暂无账号，发现阶段跳过。
+- **防再犯**：`deploy-router.sh` 改为只用 musl 目标、仅上传二进制并走
+  `/etc/init.d/polygate`；删除含占位密钥的 `polygate-router-joycode.env`。
+
+## §108 JoyCode 账号导入与上游签名修正（2026-12-03）
+
+- **目标**：把 `~/.joycode/auth.json` 的 pt_key 导入 PolyGate，新增 `joycode-cn` Provider。
+- **导入入口**：`POST /admin/api/auth/joycode/session`（需管理员 Cookie + CSRF），
+  体为 `{pt_key, tenant, login_type, app_version, name?}`；先调用上游
+  `joycode_modelList` 校验，成功才落库，外部 id 为 `joycode:cn:<tenant>:<pt_key 尾 8 位>`。
+  管理页 JoyCode 子页提供“导入 pt_key”表单。
+- **实测签名（0.2.32 修正）**：`t` 用**毫秒**；签名只覆盖 `appid&functionId&t`
+  （按 key 排序后 join `&`），body、nonce、tenant 均不参与签名；tenant 只放请求头。
+  另需 `X-JoyCode-Caller: IDE`、`X-JoyCode-IDE-Version: 0.8.6`，与 `ptKey`/
+  `loginType`/`tenant` 三头并存。此前实现带秒级 t 与 nonce/tenant/body 签名，
+  上游返回 `{"code":"1","echo":"invalid signature"}`。
+- **目录接口**：`joycode_modelList` 只接受 POST（GET 返回 code 500），body 为空对象；
+  返回 `{"code":0,"data":[{chatApiModel,label,maxTotalTokens,respMaxTokens,features,...}]}`。
+  解析器据此取 id/展示名/上下文/输出上限，`features` 含 `vision` 的 4 个模型标记
+  `supports_vision`（GLM-5.3 无）。共 5 个 `-agent` 模型。
+- **推理响应（0.2.33/0.2.34 修正）**：
+  - 上游对 `stream:false` 也以 `text/event-stream` 返回**完整 JSON**；解析需读
+    `choices[0].message`，并把 `reasoning_content` 作为 Reasoning 块保留。
+  - 消息内容必须发**纯字符串**（或 parts 数组）；单元素 parts 对象会被上游 400 拒绝。
+  - 上游拒绝在 HTTP 200 内以 `{"error":{"code","cause"}}` 返回；HTTP 与 SSE 两条路径
+    都会识别并转成 `BadRequest`/`UpstreamServer`，不再报 “No choices”。
+- **版本**：0.2.31 导入入口 → 0.2.32 签名/目录 → 0.2.33 非流式解析 → 0.2.34 内容与错误体。
+  917 测试全绿、clippy/fmt 干净；每版 musl 静态包部署，路由器 `/v1/models` 200。
+- **实测**：管理页导入成功（账号 `JoyCode 28d04a946c633cc2`，状态有效）；
+  `joycode-cn::GLM-5.3-agent` 非流式 0.9 s 返回 “pong”（17 in / 3 out），
+  流式 1.1 s 正常分帧（含 reasoning_content delta）。
+- **能力边界**：额度上游不可达，保持 `unknown`；OAuth 不可用——客户端回调固定为
+  浏览器机器的 `127.0.0.1:<authPort>`，且网关 `login.rs` 只是占位（绑端口后即释放），
+  没有回调服务。当前仅支持手工 pt_key 导入；若要走浏览器授权，需要 SSH 隧道加
+  回调服务器，复杂度高于收益。

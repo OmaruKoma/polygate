@@ -129,6 +129,14 @@ name = "Mock (development)"
 #   # language = "zh-cn"
 #   # client_version = "26.7.2"
 #   # app_id = "CodeAgent3.0"
+#   # Upstream traces show ~3 sessions per account and a ~60 s linger, which
+#   # the gateway mirrors with a start window. Raise carefully: bursts above
+#   # this budget answer 429 from CodeArts. Defaults shown.
+#   # "limits.max_in_flight" = "3"
+#   # "limits.max_starts" = "3"
+#   # "limits.window_secs" = "60"
+#   # "limits.queue_timeout_secs" = "75"
+#   # "limits.serialize_session" = "true"
 #
 # Account credential JSON (AK/SK + STS token; refresh fields optional):
 # {
