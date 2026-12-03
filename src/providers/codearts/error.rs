@@ -27,8 +27,22 @@ const MODEL_ABSENT_MARKERS: &[&str] = &[
     "benefit not found",
 ];
 const STS_EXPIRED_MARKERS: &[&str] = &["apig.0602", "security token has expired"];
+// InferHub business codes share a numeric tail, so a bare `1005` substring also
+// matches request-shape codes such as `001001005` ("the request param is
+// invalid"). Match whole codes and explicit quota phrases instead.
+// `001001005` / `81001` are InferHub request-shape rejections — most often more
+// inline images than the model accepts. Treated as target-level `Unsupported`
+// so the router fails over to another provider instead of cooling the account.
+const MULTIMODAL_LIMIT_MARKERS: &[&str] = &["001001005", "81001"];
 const REQUEST_MARKERS: &[&str] = &["001001020", "not multimodal"];
-const QUOTA_MARKERS: &[&str] = &["1005", "quota", "insufficient"];
+const QUOTA_MARKERS: &[&str] = &[
+    "14018",
+    "1005 ",
+    "code_1005",
+    ".1005\"",
+    "quota",
+    "insufficient",
+];
 
 fn public_message(prefix: &str, body: &str) -> String {
     let redacted = redact_secrets(body);
@@ -48,6 +62,18 @@ pub fn classify_http_status(status: u16, body: &str) -> GatewayError {
     let lowered = body.to_ascii_lowercase();
     let has = |markers: &[&str]| markers.iter().any(|marker| lowered.contains(marker));
 
+    if has(MULTIMODAL_LIMIT_MARKERS) {
+        return GatewayError::new(
+            ErrorKind::Unsupported,
+            public_message("CodeArts rejected the request shape", body),
+        );
+    }
+    if (status == 400 || status == 404) && has(REQUEST_MARKERS) {
+        return GatewayError::new(
+            ErrorKind::BadRequest,
+            public_message("CodeArts rejected the request shape", body),
+        );
+    }
     if status == 402 || has(QUOTA_MARKERS) {
         return GatewayError::new(
             ErrorKind::QuotaExhausted,
@@ -143,6 +169,12 @@ pub fn classify_stream_error(code: &str, message: &str) -> GatewayError {
             public_message("CodeArts model is not available for this account", &text),
         );
     }
+    if has(MULTIMODAL_LIMIT_MARKERS) {
+        return GatewayError::new(
+            ErrorKind::Unsupported,
+            public_message("CodeArts rejected the request shape", &text),
+        );
+    }
     if has(REQUEST_MARKERS) {
         return GatewayError::new(
             ErrorKind::BadRequest,
@@ -200,6 +232,28 @@ mod tests {
     fn model_absence_is_not_a_rate_limit() {
         let err = classify_http_status(404, "InferHub.002002009.404 model is not registered");
         assert_eq!(err.kind, ErrorKind::ModelUnavailable);
+    }
+
+    #[test]
+    fn a_multimodal_limit_is_target_level_not_quota() {
+        // Live 2026-12-03: three inline images answer
+        // `InferHub.001001005.400 the request param is invalid`.
+        let err = classify_http_status(
+            400,
+            "inferhub.001001005.400 the request param is invalid, please check it",
+        );
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(!err.message.contains("quota"));
+        let err = classify_stream_error("402", "inferhub.001001005.400 invalid");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn a_real_quota_code_still_maps_to_quota() {
+        let err = classify_http_status(400, r#"{"error_code":"14018","message":"quota"}"#);
+        assert_eq!(err.kind, ErrorKind::QuotaExhausted);
+        let err = classify_http_status(402, "payment required");
+        assert_eq!(err.kind, ErrorKind::QuotaExhausted);
     }
 
     #[test]

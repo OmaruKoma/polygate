@@ -243,3 +243,25 @@
   Doubao（含 5 个实验性工作模型）保持 `experimental`。
 - 部署：配置经 `doctor` 校验（13 个 provider）、重启后 `/v1/models` 返回
   joycode-cn / teleagent-cn / qwenwork-cn 均为 `verified`。
+
+## §118 多图请求的错误归类（2026-12-03）
+
+- **现象**：另一条会话在 Read 截图后报
+  `CodeArts quota exhausted: inferhub.001001005.400 the request param is invalid`。
+- **复现**：CodeArts 单次请求**最多 2 张内联图**，第 3 张即返回
+  `001001005`；3 张 4.8MB 图还同时超过 JoyCode 的 5MB 请求体上限
+  （`{"code":"1","echo":"content length exceeded 5242880 bytes"}`）。
+- **两个分类 bug**：
+  1. CodeArts `QUOTA_MARKERS` 含裸 `"1005"`，子串命中 `001001005`，把请求形状
+     错误误判为额度耗尽 → 账号被冷却、客户端看到假原因、且不换目标。
+  2. JoyCode `code:"1"` 一律判签名失效；且网关把原因放在 `echo`、`code` 为字符串，
+     `envelope_error` 只看数字 code + message，直接漏掉，客户端只看到
+     “No choices in response”。
+- **修复（0.2.43）**：
+  - CodeArts：`001001005` / `81001` 归为 `Unsupported`（目标级），不再误冷却；
+    额度标记改为完整码/短语（`14018`、`quota`、`insufficient` 等）。
+  - JoyCode：`content length exceeded` / `too large` 归为 `Unsupported`；
+    `envelope_error` 读 `echo` 字段并接受字符串 code。
+- **验证**：CodeArts 3 图现在返回 `unsupported_capability`（501，明示原因）；
+  `deepseek-v4.1.new-mix` 3 图自动换目标成功（落 qwenwork，非流式 5.5s、流式无错误帧）。
+  928 测试全绿。

@@ -286,6 +286,16 @@ pub fn classify_transport(error: reqwest::Error) -> GatewayError {
 
 /// Upstream error codes (migration note §2).
 fn code_error(code: i64, detail: &str) -> GatewayError {
+    let lowered = detail.to_ascii_lowercase();
+    // `{"code":"1","echo":"content length exceeded 5242880 bytes"}` is a body
+    // cap, not an auth failure. Treat it as a target-level shape rejection so
+    // the router fails over instead of cooling a healthy account.
+    if lowered.contains("content length exceeded") || lowered.contains("too large") {
+        return GatewayError::new(
+            ErrorKind::Unsupported,
+            format!("JoyCode rejected an oversized request{detail}"),
+        );
+    }
     match code {
         1 => GatewayError::new(
             ErrorKind::AuthInvalid,
@@ -375,14 +385,22 @@ fn envelope_error(value: &Value) -> Option<GatewayError> {
             format!("JoyCode rejected the request{}", summarize(message)),
         ));
     }
-    let code = value.get("code")?.as_i64()?;
+    // The gateway sometimes sends the code as a string (`"code":"1"`).
+    let code = match value.get("code")? {
+        Value::Number(number) => number.as_i64()?,
+        Value::String(text) => text.trim().parse::<i64>().ok()?,
+        _ => return None,
+    };
     if code == 0 || code == 200 {
         return None;
     }
+    // `echo` carries the reason on the gateway's own rejections, e.g.
+    // `{"code":"1","echo":"content length exceeded 5242880 bytes"}`.
     let message = value
         .get("message")
         .and_then(Value::as_str)
         .or_else(|| value.get("msg").and_then(Value::as_str))
+        .or_else(|| value.get("echo").and_then(Value::as_str))
         .unwrap_or_default();
     Some(code_error(code, &summarize(message)))
 }
@@ -407,6 +425,22 @@ fn summarize(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_oversized_body_is_not_an_auth_failure() {
+        let error = code_error(1, ": content length exceeded 5242880 bytes");
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        let error = code_error(1, ": invalid signature");
+        assert_eq!(error.kind, ErrorKind::AuthInvalid);
+    }
+
+    #[test]
+    fn the_gateway_echo_is_read_as_the_reason() {
+        let value = serde_json::json!({"code":"1","echo":"content length exceeded 5242880 bytes"});
+        let error = envelope_error(&value).expect("error");
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert!(error.message.contains("oversized"));
+    }
+
     use super::*;
 
     #[test]
