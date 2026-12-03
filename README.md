@@ -7,12 +7,12 @@
   <img src="https://img.shields.io/badge/rust-1.85%2B-000?logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/version-0.2.16-5bc4b5" alt="Version">
   <img src="https://img.shields.io/badge/tests-787%20passing-59bd91" alt="Tests">
-  <img src="https://img.shields.io/badge/providers-9-5bc4b5" alt="Providers">
+  <img src="https://img.shields.io/badge/providers-10-5bc4b5" alt="Providers">
 </p>
 
 <p align="center">
 多 Provider 账号池 + Coding Agent API 网关<br>
-<sub>一个 10 MB 的 Rust 二进制，把 9 个上游的账号池变成三个标准接口。</sub>
+<sub>一个 10 MB 的 Rust 二进制，把 10 个上游的账号池变成三个标准接口。</sub>
 </p>
 
 ---
@@ -49,7 +49,7 @@ SQLite 持久化、账号调度、模型别名、请求日志与签到管理。�
 
 ## 截图
 
-部署在软路由上的实际控制台（9 个 Provider、9 个账号，真实上游流量）：
+部署在软路由上的实际控制台（10 个 Provider、10 个账号，真实上游流量）：
 
 <p align="center"><img src="docs/images/dashboard.png" width="900" alt="仪表盘"></p>
 
@@ -110,6 +110,7 @@ SQLite 持久化、账号调度、模型别名、请求日志与签到管理。�
 | Doubao（字节，含豆包工作） | CN | 导入桌面端登录态 + 设备三件套（device_id / web_id / fp） | experimental（**豆包工作 5 个第三方模型为实验性**） |
 | TeleAgent（中国电信星辰） | CN | 导入桌面端令牌（tenant:JWT）+ 设备标识 | experimental（Chat/SSE/模型/额度/签到已用真实账号实测） |
 | QwenWork（千问办公） | CN | 导入桌面端 OAuth 对（access + refresh） | experimental（Chat/SSE/模型/工具调用已用真实账号实测） |
+| JoyCode（京东科技） | CN | 导入桌面端 pt_key（`~/.joycode/auth.json`） | experimental（Chat/SSE/工具/视觉/额度已用真实账号实测） |
 | TRAE（字节） | CN | 登录态 | MockVerified（无真实账号） |
 | Mock | — | 无 | 仅测试与本地演示 |
 
@@ -117,10 +118,10 @@ SQLite 持久化、账号调度、模型别名、请求日志与签到管理。�
 
 | 已用真实账号确认的项 | Provider |
 | --- | --- |
-| 授权 | CodeArts CN/Intl、Qoder CN/Intl、WorkBuddy CN/Intl、Loomy、OfficeAce、Doubao、TeleAgent、QwenWork |
-| 模型目录 | CodeArts CN（10）/Intl（2）、Qoder CN/Intl（11/15）、WorkBuddy CN/Intl（15/23）、Loomy（10）、OfficeAce（24）、Doubao（3 档对话 + 5 个工作模型，工作模型实验性）、TeleAgent（3）、QwenWork（14） |
-| 对话（网关日志 200） | CodeArts CN、WorkBuddy CN（含 SSE）、Loomy、Doubao CN、TeleAgent CN（含 SSE）、QwenWork CN（两种方言，含 SSE 与工具调用） |
-| 额度 | CodeArts CN、Qoder CN、Loomy、OfficeAce、Doubao CN（免费账号为 unknown，不写 0）、TeleAgent CN、QwenWork CN（credits，无总额字段） |
+| 授权 | CodeArts CN/Intl、Qoder CN/Intl、WorkBuddy CN/Intl、Loomy、OfficeAce、Doubao、TeleAgent、QwenWork、JoyCode |
+| 模型目录 | CodeArts CN（10）/Intl（2）、Qoder CN/Intl（11/15）、WorkBuddy CN/Intl（15/23）、Loomy（10）、OfficeAce（24）、Doubao（3 档对话 + 5 个工作模型，工作模型实验性）、TeleAgent（3）、QwenWork（14）、JoyCode（5） |
+| 对话（网关日志 200） | CodeArts CN、WorkBuddy CN（含 SSE）、Loomy、Doubao CN、TeleAgent CN（含 SSE）、QwenWork CN（两种方言，含 SSE 与工具调用）、JoyCode CN（含 SSE、工具调用与视觉） |
+| 额度 | CodeArts CN、Qoder CN、Loomy、OfficeAce、Doubao CN（免费账号为 unknown，不写 0）、TeleAgent CN、QwenWork CN（credits，无总额字段）、JoyCode CN（套餐积分 remaining/total） |
 | 签到（每日自动 + 管理台手动） | CodeArts CN、Qoder CN/Intl（+100 credits）、WorkBuddy CN（+100 credits）、TeleAgent CN（每日 100 积分） |
 
 签到默认不执行：provider 选项 `checkin.claim_enabled = "true"` 是显式授权，开启后网关为这些

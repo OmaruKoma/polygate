@@ -112,6 +112,17 @@ name = "Mock (development)"
   max_output = 8192
   aliases = ["gpt-4o-mini"]
 # ---------------------------------------------------------------------------
+# JoyCode (京东科技 coding IDE). One deployment (CN). Import the desktop login
+# material in the admin panel: the adapter signs with the client's own HMAC
+# headers (pt_key + account identity). Verification: experimental.
+# ---------------------------------------------------------------------------
+# [[providers]]
+# kind = "joycode"
+# region = "cn"
+# enabled = true
+# verification = "experimental"
+#
+# ---------------------------------------------------------------------------
 # CodeArts (M13-B, experimental: implemented against protocol research, not yet
 # verified with a real account). Accounts are imported before startup for now.
 # ---------------------------------------------------------------------------
