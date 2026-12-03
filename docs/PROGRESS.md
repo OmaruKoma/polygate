@@ -265,3 +265,14 @@
 - **验证**：CodeArts 3 图现在返回 `unsupported_capability`（501，明示原因）；
   `deepseek-v4.1.new-mix` 3 图自动换目标成功（落 qwenwork，非流式 5.5s、流式无错误帧）。
   928 测试全绿。
+
+## §119 TeleAgent 加入视觉路由（2026-12-03）
+
+- **验证**：`teleagent-cn::chat-lite` 读 64×64 纯色图答 Yellow，读七段数码管答 “42”
+  （1.7 s，53 in / 47 out）；`chat-flash` 也答对颜色；`chat-pro` / `chat-flagship`
+  仍拒图（20041 / 非 VLM），保持文本。
+- **变更**：`deepseek-v4.1.new-mix` 中 `teleagent-cn::chat-lite` 行
+  `capabilities={"vision":true}`。别名现在有 6 个视觉目标
+  （codearts / workbuddy / qwenwork / joycode / teleagent + 文本 qoder 两行）。
+- **实测**：别名带图连发 4 次全部答 Green；日志落点覆盖 qwenwork / workbuddy /
+  codearts / qoder-cn 等，qoder 在文本请求中仍正常。
