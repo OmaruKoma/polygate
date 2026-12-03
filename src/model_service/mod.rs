@@ -34,7 +34,7 @@ use crate::storage::{ModelRoutePatch, ModelRouteRow, NewModelRoute, Storage};
 /// not by model name: entries appear here only after a real request returned
 /// the right colour.
 pub fn verified_vision(kind: ProviderKind, region: Region, model: &str) -> bool {
-    use ProviderKind::{Officeace, Qoder, Workbuddy};
+    use ProviderKind::{Officeace, Qoder, Teleagent, Workbuddy};
     use Region::{Cn, Intl};
     matches!(
         (kind, region, model),
@@ -55,6 +55,11 @@ pub fn verified_vision(kind: ProviderKind, region: Region, model: &str) -> bool 
             )
             | (Workbuddy, Intl, "kimi-k3" | "deepseek-v4.1-flash")
             | (Officeace, Cn, "deepseek-v4.1-flash" | "kimi-k3")
+            // TeleAgent: `chat-flash` read a seven-segment "42"/"17" correctly
+            // (2026-12-01); `chat-lite` parsed the segments but is reasoning
+            // heavy, so give it room in `max_tokens`. `chat-pro` answers 20041
+            // (not a VLM) and `chat-flagship` rejects non-text content types.
+            | (Teleagent, Cn, "chat-flash" | "chat-lite")
     )
 }
 
@@ -611,5 +616,16 @@ mod verified_vision_tests {
         // `is_vl` says otherwise, but both answered "Unknown" with an image.
         assert!(!verified_vision(ProviderKind::Qoder, Region::Cn, "dmodel"));
         assert!(!verified_vision(ProviderKind::Qoder, Region::Cn, "gmodel"));
+        // TeleAgent: chat-flash read "42"/"17" off a seven-segment PNG.
+        assert!(verified_vision(
+            ProviderKind::Teleagent,
+            Region::Cn,
+            "chat-flash"
+        ));
+        assert!(!verified_vision(
+            ProviderKind::Teleagent,
+            Region::Cn,
+            "chat-pro"
+        ));
     }
 }

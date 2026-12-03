@@ -229,6 +229,7 @@ pub enum ProviderKind {
     Doubao,
     Teleagent,
     Qwenwork,
+    Joycode,
     Mock,
 }
 
@@ -244,6 +245,7 @@ impl ProviderKind {
             ProviderKind::Doubao => "doubao",
             ProviderKind::Teleagent => "teleagent",
             ProviderKind::Qwenwork => "qwenwork",
+            ProviderKind::Joycode => "joycode",
             ProviderKind::Mock => "mock",
         }
     }
@@ -258,6 +260,7 @@ impl ProviderKind {
             "doubao" => Some(ProviderKind::Doubao),
             "teleagent" => Some(ProviderKind::Teleagent),
             "qwenwork" => Some(ProviderKind::Qwenwork),
+            "joycode" => Some(ProviderKind::Joycode),
             "mock" => Some(ProviderKind::Mock),
             _ => None,
         }
@@ -273,6 +276,7 @@ impl ProviderKind {
             ProviderKind::Doubao => "ByteDance Doubao",
             ProviderKind::Teleagent => "China Telecom TeleAgent",
             ProviderKind::Qwenwork => "Alibaba QwenWork (千问办公)",
+            ProviderKind::Joycode => "京东科技 JoyCode",
             ProviderKind::Mock => "Mock (development)",
         }
     }

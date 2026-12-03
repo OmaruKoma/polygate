@@ -80,7 +80,8 @@ impl CodeArtsHttp {
             .map_err(|error| GatewayError::config(format!("invalid CodeArts base_url: {error}")))?;
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(20))
-            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_idle_timeout(Duration::from_secs(120))
+            .tcp_keepalive(Duration::from_secs(30))
             .build()
             .map_err(|error| GatewayError::config(format!("cannot build HTTP client: {error}")))?;
         Ok(Self {

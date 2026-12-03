@@ -100,7 +100,8 @@ impl Gateway {
             (*storage).clone(),
             accounts.clone(),
             LimitPolicy::codearts(),
-        )?;
+        )?
+        .with_codearts_policy(codearts_limit_policy(&config)?)?;
         let registry = Arc::new(build_registry(&config, &accounts)?);
         // Rotation/weights/quota/cooldown live in the scheduler; the session
         // router keeps stickiness and per-account concurrency.
@@ -313,12 +314,62 @@ impl Gateway {
 /// therefore recycled well before a typical 60 s server keep-alive, and TCP
 /// keepalive surfaces a dead peer instead of hanging.
 fn provider_http_client() -> reqwest::Client {
+    // Cross-border providers (WorkBuddy Intl in ap-southeast-1) pay a fresh
+    // TCP+TLS handshake per request when the pool drops an idle socket; agent
+    // turns are often tens of seconds apart, so keep sockets warm longer.
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
-        .pool_idle_timeout(std::time::Duration::from_secs(10))
-        .tcp_keepalive(std::time::Duration::from_secs(15))
+        .pool_idle_timeout(std::time::Duration::from_secs(120))
+        .tcp_keepalive(std::time::Duration::from_secs(30))
         .build()
         .unwrap_or_default()
+}
+
+/// CodeArts start-window policy. Defaults mirror the reference traces (3 starts
+/// per 60 s per account); providers may tune it with `limits.*` options:
+/// `limits.max_in_flight`, `limits.max_starts`, `limits.window_secs`,
+/// `limits.queue_timeout_secs`, `limits.serialize_session`.
+fn codearts_limit_policy(config: &Config) -> Result<LimitPolicy, GatewayError> {
+    let mut policy = LimitPolicy::codearts();
+    for provider in &config.providers {
+        if provider.kind != ProviderKind::Codearts || !provider.enabled {
+            continue;
+        }
+        if let Some(value) = option(provider, "limits.max_in_flight") {
+            policy.max_in_flight = value.parse().map_err(|_| {
+                GatewayError::config("codearts limits.max_in_flight must be a positive integer")
+            })?;
+        }
+        if let Some(value) = option(provider, "limits.max_starts") {
+            policy.max_starts = value.parse().map_err(|_| {
+                GatewayError::config("codearts limits.max_starts must be a non-negative integer")
+            })?;
+        }
+        if let Some(value) = option(provider, "limits.window_secs") {
+            let secs: u64 = value
+                .parse()
+                .map_err(|_| GatewayError::config("codearts limits.window_secs must be seconds"))?;
+            policy.window = std::time::Duration::from_secs(secs);
+        }
+        if let Some(value) = option(provider, "limits.queue_timeout_secs") {
+            let secs: u64 = value.parse().map_err(|_| {
+                GatewayError::config("codearts limits.queue_timeout_secs must be seconds")
+            })?;
+            policy.queue_timeout = std::time::Duration::from_secs(secs);
+        }
+        if let Some(value) = option(provider, "limits.serialize_session") {
+            policy.serialize_session = match value.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => true,
+                "false" | "0" | "no" => false,
+                _ => {
+                    return Err(GatewayError::config(
+                        "codearts limits.serialize_session must be true or false",
+                    ))
+                }
+            };
+        }
+    }
+    Ok(policy)
 }
 
 fn build_registry(
@@ -515,6 +566,31 @@ fn build_registry(
                     ),
                 };
                 registry.register(Arc::new(qwenwork))?;
+            }
+            ProviderKind::Joycode => {
+                // One deployment; the HMAC gateway is CN-only.
+                if !crate::providers::joycode::region::supported(provider.region) {
+                    return Err(GatewayError::config(
+                        "provider joycode has only one deployment; use region = \"cn\"",
+                    ));
+                }
+                let client = provider_http_client();
+                let joycode = match provider.base_url.as_deref() {
+                    Some(base) => crate::providers::joycode::JoycodeProvider::with_base(
+                        provider.provider_id(),
+                        provider.region,
+                        provider.verification(),
+                        client,
+                        base,
+                    ),
+                    None => crate::providers::joycode::JoycodeProvider::new(
+                        provider.provider_id(),
+                        provider.region,
+                        provider.verification(),
+                        client,
+                    ),
+                };
+                registry.register(Arc::new(joycode))?;
             }
             ProviderKind::Workbuddy => {
                 let client = provider_http_client();

@@ -34,6 +34,7 @@ mod tests;
 
 pub mod codearts;
 pub mod doubao;
+pub mod joycode;
 pub mod loomy;
 pub mod officeace;
 pub mod profile;
@@ -45,6 +46,7 @@ pub mod workbuddy;
 
 pub use codearts::{ClientHeaders, CodeArtsHttp, CodeArtsProvider};
 pub use doubao::DoubaoProvider;
+pub use joycode::JoycodeProvider;
 pub use loomy::LoomyProvider;
 pub use officeace::OfficeAceProvider;
 pub use qwenwork::QwenworkProvider;

@@ -207,6 +207,8 @@ pub struct SessionBindingService {
     storage: Storage,
     accounts: AccountService,
     policy: LimitPolicy,
+    /// CodeArts picks its own policy: its upstream traces sessions for ~60 s.
+    codearts: LimitPolicy,
     ttl: Duration,
     limiter: AccountLimiter,
     gate: SessionGate,
@@ -223,6 +225,7 @@ impl SessionBindingService {
             storage,
             accounts,
             policy,
+            codearts: policy,
             ttl: Duration::from_secs(24 * 3600),
             limiter: AccountLimiter::new(policy),
             gate: SessionGate::default(),
@@ -232,6 +235,13 @@ impl SessionBindingService {
     pub fn with_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;
         self
+    }
+
+    /// Override the CodeArts start window and concurrency (provider options
+    /// `limits.*`). Other providers keep the generic account policy.
+    pub fn with_codearts_policy(mut self, policy: LimitPolicy) -> Result<Self, GatewayError> {
+        self.codearts = policy.validate()?;
+        Ok(self)
     }
 
     pub fn policy(&self) -> LimitPolicy {
@@ -244,7 +254,7 @@ impl SessionBindingService {
     /// timeout and same-session serialization, but no start window.
     fn policy_for(&self, kind: ProviderKind) -> LimitPolicy {
         match kind {
-            ProviderKind::Codearts => self.policy,
+            ProviderKind::Codearts => self.codearts,
             _ => LimitPolicy {
                 max_starts: 0,
                 window: Duration::ZERO,

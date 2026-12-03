@@ -391,6 +391,12 @@ fn anthropic_error_response(err: &GatewayError) -> Response {
 }
 
 const MAX_DISPATCH_ATTEMPTS: usize = 3;
+/// A rate-limited pool (every account answered 429) is frequently just full,
+/// not broken: CodeArts closes a session slightly after the 60 s start window
+/// frees the slot, so an immediate retry hits the same wall. Rather than
+/// failing the client, wait out the remaining session TTL within this budget.
+const RATE_LIMIT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(40);
+const RATE_LIMIT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Shared pipeline for every wire API: validate → resolve model → dispatch.
 async fn handle_wire<W: WireRequest>(
@@ -545,72 +551,75 @@ async fn dispatch<W: WireRequest>(
     let mut last_error: Option<GatewayError> = None;
     let mut final_log: Option<LogContext> = None;
 
-    for target in order_targets(&resolved.targets, &session_id) {
-        let provider = match state
-            .registry
-            .require_capability(&target.provider, capability)
-        {
-            Ok(provider) => provider,
-            Err(error) => {
-                last_error = Some(error);
-                continue;
-            }
-        };
-        loop {
-            if attempts >= MAX_DISPATCH_ATTEMPTS {
-                break;
-            }
-            attempts += 1;
-            let route = match (&state.router, target.provider.kind) {
-                (Some(router), kind) if kind != ProviderKind::Mock => {
-                    let key = SessionKey::new(session_id.clone(), kind, target.provider.region);
-                    // A conversation resolved through an alias is kept on one
-                    // provider *and* one account for the binding TTL. Picking a
-                    // different account per request throws away the upstream
-                    // prompt cache and changes quality mid-task.
-                    let opened = if resolved.is_alias {
-                        router.open_affine(key, &excluded).await
-                    } else {
-                        router.open_excluding(key, &excluded).await
-                    };
-                    match opened {
-                        Ok(route) => Some(route),
-                        Err(error) => {
-                            // Keep the upstream failure that triggered the
-                            // retry: "no other account" is only a consequence.
-                            if last_error.is_none() || !matches!(error.kind, ErrorKind::NoCapacity)
-                            {
-                                last_error = Some(error);
+    loop {
+        for target in order_targets(&resolved.targets, &session_id) {
+            let provider = match state
+                .registry
+                .require_capability(&target.provider, capability)
+            {
+                Ok(provider) => provider,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            loop {
+                if attempts >= MAX_DISPATCH_ATTEMPTS {
+                    break;
+                }
+                attempts += 1;
+                let route = match (&state.router, target.provider.kind) {
+                    (Some(router), kind) if kind != ProviderKind::Mock => {
+                        let key = SessionKey::new(session_id.clone(), kind, target.provider.region);
+                        // A conversation resolved through an alias is kept on one
+                        // provider *and* one account for the binding TTL. Picking a
+                        // different account per request throws away the upstream
+                        // prompt cache and changes quality mid-task.
+                        let opened = if resolved.is_alias {
+                            router.open_affine(key, &excluded).await
+                        } else {
+                            router.open_excluding(key, &excluded).await
+                        };
+                        match opened {
+                            Ok(route) => Some(route),
+                            Err(error) => {
+                                // Keep the upstream failure that triggered the
+                                // retry: "no other account" is only a consequence.
+                                if last_error.is_none()
+                                    || !matches!(error.kind, ErrorKind::NoCapacity)
+                                {
+                                    last_error = Some(error);
+                                }
+                                break;
                             }
-                            break;
                         }
                     }
-                }
-                _ => None,
-            };
-            let (credential, context) = match &route {
-                Some(route) => (route.credential().clone(), route.provider_context()),
-                None => (
-                    Credential::from_value(json!({})),
-                    ProviderContext::default(),
-                ),
-            };
-            let log = state.storage.as_ref().map(|storage| LogContext {
-                storage: storage.clone(),
-                request_id: Uuid::new_v4().to_string(),
-                provider: Some(target.provider_id.clone()),
-                provider_kind: target.provider.kind.as_str().to_string(),
-                region: Some(target.provider.region.as_str().to_string()),
-                account_id: route.as_ref().map(|route| route.account_id().to_string()),
-                model_alias: resolved.exposed_id.clone(),
-                upstream_model: target.upstream_id.clone(),
-                api: request.api_name(),
-                stream: streaming,
-                started,
-            });
-            final_log = log.clone();
-            let internal =
-                match request.to_chat_request(&target.upstream_id, Uuid::new_v4().to_string()) {
+                    _ => None,
+                };
+                let (credential, context) = match &route {
+                    Some(route) => (route.credential().clone(), route.provider_context()),
+                    None => (
+                        Credential::from_value(json!({})),
+                        ProviderContext::default(),
+                    ),
+                };
+                let log = state.storage.as_ref().map(|storage| LogContext {
+                    storage: storage.clone(),
+                    request_id: Uuid::new_v4().to_string(),
+                    provider: Some(target.provider_id.clone()),
+                    provider_kind: target.provider.kind.as_str().to_string(),
+                    region: Some(target.provider.region.as_str().to_string()),
+                    account_id: route.as_ref().map(|route| route.account_id().to_string()),
+                    model_alias: resolved.exposed_id.clone(),
+                    upstream_model: target.upstream_id.clone(),
+                    api: request.api_name(),
+                    stream: streaming,
+                    started,
+                });
+                final_log = log.clone();
+                let internal = match request
+                    .to_chat_request(&target.upstream_id, Uuid::new_v4().to_string())
+                {
                     Ok(internal) => internal,
                     Err(error) => {
                         if let Some(route) = route {
@@ -620,83 +629,104 @@ async fn dispatch<W: WireRequest>(
                     }
                 };
 
-            if streaming {
-                match provider
-                    .chat_stream_with_context(&context, &credential, internal)
-                    .await
-                {
-                    Ok(stream) => {
-                        let stream = match (state.router.clone(), route) {
-                            (Some(router), Some(route)) => leased_stream(stream, router, route),
-                            _ => stream,
-                        };
-                        let stream = match log {
-                            Some(log) => observing_stream(stream, log),
-                            None => stream,
-                        };
-                        let translator = request.translator(resolved.exposed_id.clone());
-                        return Ok(Sse::new(sse::to_sse(stream, translator)).into_response());
-                    }
-                    Err(error) => {
-                        let account = route.as_ref().map(|route| route.account_id().to_string());
-                        let again = retry_same_target(&error);
-                        fail_route(state, route, &error).await;
-                        exclude_account(&mut excluded, account);
-                        last_error = Some(error);
-                        if again {
-                            continue;
+                if streaming {
+                    match provider
+                        .chat_stream_with_context(&context, &credential, internal)
+                        .await
+                    {
+                        Ok(stream) => {
+                            let stream = match (state.router.clone(), route) {
+                                (Some(router), Some(route)) => leased_stream(stream, router, route),
+                                _ => stream,
+                            };
+                            let stream = match log {
+                                Some(log) => observing_stream(stream, log),
+                                None => stream,
+                            };
+                            let translator = request.translator(resolved.exposed_id.clone());
+                            return Ok(Sse::new(sse::to_sse(stream, translator)).into_response());
                         }
-                        break;
-                    }
-                }
-            } else {
-                match provider
-                    .chat_with_context(&context, &credential, internal)
-                    .await
-                {
-                    Ok(response) => {
-                        if let (Some(router), Some(route)) = (&state.router, route) {
-                            router.finish(route).await;
-                        }
-                        let (input, output) = response
-                            .usage
-                            .map(|usage| (usage.input_tokens as i64, usage.output_tokens as i64))
-                            .unwrap_or((0, 0));
-                        let body = match request.render(&response, &resolved.exposed_id) {
-                            Ok(body) => body,
-                            Err(error) => {
-                                if let Some(log) = log {
-                                    log.write(
-                                        error.kind.http_status().as_u16(),
-                                        Some(error.kind),
-                                        input,
-                                        output,
-                                    )
-                                    .await;
-                                }
-                                return Err(error);
+                        Err(error) => {
+                            let account =
+                                route.as_ref().map(|route| route.account_id().to_string());
+                            let again = retry_same_target(&error);
+                            fail_route(state, route, &error).await;
+                            exclude_account(&mut excluded, account);
+                            last_error = Some(error);
+                            if again {
+                                continue;
                             }
-                        };
-                        if let Some(log) = log {
-                            log.write(200, None, input, output).await;
+                            break;
                         }
-                        record_usage(state, target, &resolved.exposed_id, &response, "ok").await;
-                        return Ok(Json(body).into_response());
                     }
-                    Err(error) => {
-                        let account = route.as_ref().map(|route| route.account_id().to_string());
-                        let again = retry_same_target(&error);
-                        fail_route(state, route, &error).await;
-                        exclude_account(&mut excluded, account);
-                        last_error = Some(error);
-                        if again {
-                            continue;
+                } else {
+                    match provider
+                        .chat_with_context(&context, &credential, internal)
+                        .await
+                    {
+                        Ok(response) => {
+                            if let (Some(router), Some(route)) = (&state.router, route) {
+                                router.finish(route).await;
+                            }
+                            let (input, output) = response
+                                .usage
+                                .map(|usage| {
+                                    (usage.input_tokens as i64, usage.output_tokens as i64)
+                                })
+                                .unwrap_or((0, 0));
+                            let body = match request.render(&response, &resolved.exposed_id) {
+                                Ok(body) => body,
+                                Err(error) => {
+                                    if let Some(log) = log {
+                                        log.write(
+                                            error.kind.http_status().as_u16(),
+                                            Some(error.kind),
+                                            input,
+                                            output,
+                                        )
+                                        .await;
+                                    }
+                                    return Err(error);
+                                }
+                            };
+                            if let Some(log) = log {
+                                log.write(200, None, input, output).await;
+                            }
+                            record_usage(state, target, &resolved.exposed_id, &response, "ok")
+                                .await;
+                            return Ok(Json(body).into_response());
                         }
-                        break;
+                        Err(error) => {
+                            let account =
+                                route.as_ref().map(|route| route.account_id().to_string());
+                            let again = retry_same_target(&error);
+                            fail_route(state, route, &error).await;
+                            exclude_account(&mut excluded, account);
+                            last_error = Some(error);
+                            if again {
+                                continue;
+                            }
+                            break;
+                        }
                     }
                 }
             }
         }
+
+        // Every account answered with a rate limit. Wait out the remaining
+        // upstream slot lifetime instead of handing the client a 429.
+        let rate_limited = state.router.is_some()
+            && matches!(
+                last_error.as_ref(),
+                Some(error) if error.kind == ErrorKind::RateLimited
+            );
+        if rate_limited && started.elapsed() < RATE_LIMIT_WAIT_BUDGET {
+            excluded.clear();
+            attempts = 0;
+            tokio::time::sleep(RATE_LIMIT_RETRY_DELAY).await;
+            continue;
+        }
+        break;
     }
 
     let error = last_error.unwrap_or_else(|| {

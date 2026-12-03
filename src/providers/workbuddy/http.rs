@@ -167,15 +167,13 @@ impl WorkbuddyHttp {
         credential: &WorkbuddyCredential,
     ) -> Result<(u16, String), GatewayError> {
         let url = format!("{}{}", self.billing_base, path);
-        let response = self
+        let request = self
             .client
             .post(&url)
             .headers(self.headers(credential, "application/json", Call::Billing))
             .json(body)
-            .timeout(self.timeout)
-            .send()
-            .await
-            .map_err(|error| classify_transport(&error))?;
+            .timeout(self.timeout);
+        let response = self.send(request).await?;
         let status = response.status().as_u16();
         let body = limited_body(response, MAX_ERROR_BODY_BYTES).await?;
         Ok((status, body))
@@ -189,14 +187,12 @@ impl WorkbuddyHttp {
         body: &Value,
     ) -> Result<reqwest::Response, GatewayError> {
         let url = region::realm(self.region).chat_url(&self.base);
-        let response = self
+        let request = self
             .client
             .post(&url)
             .headers(self.headers(credential, "text/event-stream", Call::Chat))
-            .json(body)
-            .send()
-            .await
-            .map_err(|error| classify_transport(&error))?;
+            .json(body);
+        let response = self.send(request).await?;
         let status = response.status().as_u16();
         let content_type = response
             .headers()
@@ -264,10 +260,7 @@ impl WorkbuddyHttp {
             .headers(headers)
             .json(&serde_json::json!({}))
             .timeout(self.timeout);
-        let response = request
-            .send()
-            .await
-            .map_err(|error| classify_transport(&error))?;
+        let response = self.send(request).await?;
         let status = response.status().as_u16();
         if status == 401 || status == 403 {
             // A rejected refresh token is terminal: retrying the same value
@@ -357,15 +350,33 @@ impl WorkbuddyHttp {
         headers
     }
 
+    /// Send a request, retrying once when the connection itself failed. A
+    /// connect error means no bytes reached the upstream, so the retry is safe
+    /// even for POST and cannot duplicate a chat turn.
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, GatewayError> {
+        let retry = request.try_clone();
+        match request.send().await {
+            Ok(response) => Ok(response),
+            Err(error) if error.is_connect() => match retry {
+                Some(retry) => retry
+                    .send()
+                    .await
+                    .map_err(|error| classify_transport(&error)),
+                None => Err(classify_transport(&error)),
+            },
+            Err(error) => Err(classify_transport(&error)),
+        }
+    }
+
     async fn send_json(
         &self,
         request: reqwest::RequestBuilder,
         url: &str,
     ) -> Result<Value, GatewayError> {
-        let response = request
-            .send()
-            .await
-            .map_err(|error| classify_transport(&error))?;
+        let response = self.send(request).await?;
         let status = response.status().as_u16();
         let body = limited_body(response, MAX_JSON_BODY_BYTES).await?;
         if !(200..300).contains(&status) {
