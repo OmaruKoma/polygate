@@ -11,14 +11,13 @@ use crate::config::{ProviderKind, Region, Verification};
 use crate::error::{ErrorKind, GatewayError};
 use crate::protocol::{ChatRequest, ChatResponse};
 use crate::providers::{
-    Capabilities, ChatStream, Provider, ProviderContext, ProviderInfo, StreamEvent, StreamItem,
-    UpstreamModel,
+    Capabilities, ChatStream, Provider, ProviderContext, ProviderInfo, StreamItem, UpstreamModel,
 };
 use crate::quota::QuotaSnapshot;
 
 use super::convert;
 use super::credential::JoycodeCredential;
-use super::events::{parse_frame, SseDecoder};
+use super::events::{parse_frame, Frame, SseDecoder, StreamTranslator};
 use super::http::JoycodeHttp;
 use super::models::{parse_catalog_with, Limits};
 use super::quota::parse_user_center;
@@ -119,6 +118,7 @@ impl JoycodeProvider {
             decoder: SseDecoder::new(),
             frames: VecDeque::new(),
             queue: VecDeque::new(),
+            translator: StreamTranslator::new(request.model.clone()),
             done: false,
             eof: false,
             idle: self.stream_idle,
@@ -211,8 +211,9 @@ impl Provider for JoycodeProvider {
 struct StreamState {
     body: Option<reqwest::Response>,
     decoder: SseDecoder,
-    frames: VecDeque<String>,
+    frames: VecDeque<Frame>,
     queue: VecDeque<StreamItem>,
+    translator: StreamTranslator,
     done: bool,
     eof: bool,
     idle: std::time::Duration,
@@ -228,6 +229,11 @@ impl StreamState {
         });
     }
 
+    /// Queue every event produced by one frame, then hand the caller the next
+    /// pending item. The translator emits Start, deltas, tool fragments,
+    /// Usage and finally Finish; Usage must reach the logging wrapper so
+    /// streamed requests are accounted, and Finish must reach the relay or it
+    /// reports "stream ended without a terminal event".
     async fn next(&mut self) -> Option<StreamItem> {
         if let Some(item) = self.queue.pop_front() {
             return Some(item);
@@ -237,30 +243,36 @@ impl StreamState {
         }
         loop {
             if let Some(frame) = self.frames.pop_front() {
-                match parse_frame(&frame) {
-                    // The terminal frame must reach the relay: swallowing it makes
-                    // the SSE writer report "stream ended without a terminal event".
-                    Ok(Ok(event @ StreamEvent::Finish { .. })) => {
+                match frame {
+                    Frame::Data(value) => {
+                        for event in self.translator.push(&value) {
+                            self.queue.push_back(Ok(event));
+                        }
+                    }
+                    Frame::Done => {
                         self.done = true;
                         self.drain();
-                        return Some(Ok(event));
-                    }
-                    Ok(item) => {
-                        self.queue.push_back(item);
-                        if let Some(item) = self.queue.pop_front() {
-                            return Some(item);
+                        if let Some(event) = self.translator.finish() {
+                            self.queue.push_back(Ok(event));
                         }
-                        continue;
-                    }
-                    Err(error) => {
-                        self.done = true;
-                        return Some(Err(error));
                     }
                 }
+                if let Some(item) = self.queue.pop_front() {
+                    return Some(item);
+                }
+                if self.done {
+                    return None;
+                }
+                continue;
             }
             if self.eof {
                 self.done = true;
-                self.drain();
+                if let Some(event) = self.translator.finish() {
+                    self.queue.push_back(Ok(event));
+                }
+                if let Some(item) = self.queue.pop_front() {
+                    return Some(item);
+                }
                 return None;
             }
             let Some(body) = self.body.as_mut() else {
@@ -271,9 +283,22 @@ impl StreamState {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => {
                     self.eof = true;
-                    let frames = self.decoder.drain_buffer();
-                    if !frames.is_empty() {
-                        self.frames.extend(frames);
+                    match self.decoder.finish() {
+                        Ok(raw_frames) => {
+                            for raw in raw_frames {
+                                match parse_frame(&raw) {
+                                    Ok(frame) => self.frames.push_back(frame),
+                                    Err(error) => {
+                                        self.done = true;
+                                        return Some(Err(error));
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            self.done = true;
+                            return Some(Err(error));
+                        }
                     }
                     continue;
                 }
@@ -290,7 +315,17 @@ impl StreamState {
                 }
             };
             match self.decoder.push(&chunk) {
-                Ok(frames) => self.frames.extend(frames),
+                Ok(raw_frames) => {
+                    for raw in raw_frames {
+                        match parse_frame(&raw) {
+                            Ok(frame) => self.frames.push_back(frame),
+                            Err(error) => {
+                                self.done = true;
+                                return Some(Err(error));
+                            }
+                        }
+                    }
+                }
                 Err(error) => {
                     self.done = true;
                     return Some(Err(error));

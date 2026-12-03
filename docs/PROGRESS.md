@@ -134,3 +134,23 @@
 - **修复**：终结帧改为返回 `Some(Ok(Finish))`，随后 `done` 置位结束迭代。
   实测网关流式以 `finish_reason:"stop"` + `data: [DONE]` 收尾，无错误帧。
 - **版本**：0.2.36，musl 包已部署路由器。
+
+## §110 JoyCode 工具调用与流式用量（2026-12-03）
+
+- **工具调用缺失**：上游 `finish_reason:"tool_calls"` 与 `delta.tool_calls[]`
+  都正常，但旧转换层只读文本/推理，工具调用被静默丢弃；mix 别名里挂了
+  joycode 目标，agent 任务一旦落到这里就会“只有文本没有工具”。**修复**：
+  - `convert.rs` 重写为完整 OpenAI 映射：tools/tool_choice/tool 消息/
+    assistant tool_calls 回传、`ContentBlock::ToolCall` 解析、temperature/
+    top_p/stop；文本消息保持纯字符串。
+  - `events.rs` 引入流翻译器：Start、reasoning/text delta、
+    ToolCallStart/ArgsDelta（按 index 聚合）、Usage、Finish；SSE 解码器改为
+    按空行成帧。
+- **流式用量为 0**：旧逻辑在空 choices 的 usage 帧上直接结束，token 从未入账。
+  现在 Usage 事件会先交给日志包装层，再发 Finish。实测 joycode 流式行
+  in=162 / out=17 正常记录。
+- **实测（0.2.37，已部署）**：非流式工具调用返回
+  `tool_calls[{id,type,function{name,arguments}}]` + usage；流式 10 帧含
+  tool_calls 分片与 `finish_reason:"tool_calls"`；多轮 tool 结果回传后模型
+  给出最终答案；temperature/top_p/stop/tool_choice 组合无 400。
+- **其余风险**：视觉仅目录声明未实测；pt_key 过期需手工重导；单账号并发上限未知。
