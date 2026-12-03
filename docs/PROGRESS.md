@@ -178,3 +178,17 @@
 - **实测**：绿色 64×64 PNG 连发 3 次全部回答 “Green”；
   请求日志落点 joycode-cn ×2、codearts-cn ×1，qoder 被正确排除。
   文本请求不受影响，仍可使用全部 5 个目标。
+
+## §113 deepseek-v4.1.new-mix 打开视觉路由（2026-12-03）
+
+- **逐目标实测**（64×64 纯色图问主色）：
+  - codearts-cn `deepseek-v4.1-flash-1017` → Yellow，2.7 s
+  - workbuddy-cn `deepseek-v4.1-flash` → Yellow，1.5 s
+  - qwenwork-cn `deepseek-flash` → Gold（能看到图，颜色词偏保守），3.1 s
+  - joycode-cn `DeepSeek-V4.1-Flash-1017-agent` → Yellow，1.7 s
+- **行级变更**：上述四行 `capabilities={"vision":true}`；officeace-cn（目录未声明）、
+  workbuddy-intl（-sg 变体不支持）、qoder-cn/qoder-intl（dfmodel 纯文本）、
+  loomy-cn 保持文本。
+- **别名实测**：红色图连发 4 次全部 “Red”；请求日志落点 qwenwork-cn、
+  codearts-cn、joycode-cn ×2，qoder 未被选中。`/v1/models` 别名上报
+  `vision:true`；文本请求仍走全部 9 个目标。
