@@ -167,3 +167,14 @@
   - MiniMax-M3-agent：Red / “42”（思考以 `<think>` 形式写在正文里，需多给输出）
 - **结论**：目录里声明 `vision` 的四个 JoyCode 模型全部真实可看图；已加入
   `model_service::verified_vision` 白名单。GLM-5.3-agent 无 vision 声明，未测。
+
+## §112 kimik3.1pro-mix 打开视觉路由（2026-12-03）
+
+- **现状核对**：别名 5 个目标此前 `capabilities:{}`，别名整体 `vision:false`，
+  带图请求必 400；且 qoder-cn / qoder-intl 的 `kmodel_latest` 本身是纯文本。
+- **变更（管理 API，行级）**：给 codearts-cn、workbuddy-cn、joycode-cn 三行
+  `PATCH capabilities={"vision":true}`；qoder 两行保持文本。别名现在
+  `/v1/models` 上报 `vision:true`，带图请求只会落到这三个目标。
+- **实测**：绿色 64×64 PNG 连发 3 次全部回答 “Green”；
+  请求日志落点 joycode-cn ×2、codearts-cn ×1，qoder 被正确排除。
+  文本请求不受影响，仍可使用全部 5 个目标。
