@@ -207,3 +207,17 @@
   `workbuddy-intl` 首启超时缺目录，管理端刷新即补齐。
 - **待办**：若想进一步缩短，可把发现完全移到监听之后异步执行（当前仍等待
   最慢 Provider 的预算上限）。
+
+## §115 工具结果里的截图导致 400（2026-12-03）
+
+- **现象**：Qoder 对话连续三次报
+  `inference.chatCompletions.stream: HTTP 400: {"error":{"message":"tool content on...`。
+- **根因**：Qoder 把截图放进 `tool` 消息的 `content` 数组
+  （`[text, image_url]`），OpenAI 解析层只接受纯文本 tool 内容，直接 400
+  `tool content only supports text parts, got image_url`。请求在路由前就被拒，
+  所以 `request_logs` 里没有记录。
+- **修复（0.2.41）**：`tool_content_parts()` 允许文本 + 图片混合；文本留在
+  `tool` 消息，图片拆成紧随其后的 `user` 图片消息（标注来源）。未知 part 类型
+  降级为占位文本，不再 400。纯文本 tool 结果行为不变。
+- **实测**：同一个 `[text, image_url]` tool 结果，`joycode-cn::DeepSeek-V4.1-Flash-1017-agent`
+  与 `deepseek-v4.1.new-mix` 别名均 200，正确答出蓝色。新增两个单测（924 全绿）。

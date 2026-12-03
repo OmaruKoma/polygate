@@ -256,7 +256,7 @@ impl ChatCompletionRequest {
     ) -> Result<ChatRequest, GatewayError> {
         let mut messages = Vec::with_capacity(self.messages.len());
         for message in &self.messages {
-            messages.push(convert_message(message)?);
+            messages.extend(convert_message(message)?);
         }
 
         let tools = match &self.tools {
@@ -309,7 +309,7 @@ fn parse_role(role: &str) -> Result<MessageRole, GatewayError> {
     }
 }
 
-fn convert_message(message: &WireMessage) -> Result<ChatMessage, GatewayError> {
+fn convert_message(message: &WireMessage) -> Result<Vec<ChatMessage>, GatewayError> {
     let role = parse_role(&message.role)?;
 
     if role == MessageRole::Tool {
@@ -329,11 +329,22 @@ fn convert_message(message: &WireMessage) -> Result<ChatMessage, GatewayError> {
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .ok_or_else(|| GatewayError::bad_request("tool message requires `tool_call_id`"))?;
-        let content = tool_content(message)?;
-        return Ok(ChatMessage::new(
+        let (content, images) = tool_content_parts(message)?;
+        let mut out = vec![ChatMessage::new(
             MessageRole::Tool,
             vec![ContentBlock::ToolResult(ToolResult::new(call_id, content))],
-        ));
+        )];
+        // Clients (Qoder among them) attach screenshots to a tool result. The
+        // OpenAI wire has no image slot inside a `tool` message, so the images
+        // ride in a user message right after it. Everything else stays put.
+        if !images.is_empty() {
+            let mut blocks = vec![ContentBlock::text(
+                "Image returned by the tool result above.",
+            )];
+            blocks.extend(images);
+            out.push(ChatMessage::new(MessageRole::User, blocks));
+        }
+        return Ok(out);
     }
 
     if message.tool_call_id.is_some() {
@@ -397,14 +408,15 @@ fn convert_message(message: &WireMessage) -> Result<ChatMessage, GatewayError> {
 
     let mut converted = ChatMessage::new(role, blocks);
     converted.name = message.name.clone();
-    Ok(converted)
+    Ok(vec![converted])
 }
 
-fn tool_content(message: &WireMessage) -> Result<String, GatewayError> {
+fn tool_content_parts(message: &WireMessage) -> Result<(String, Vec<ContentBlock>), GatewayError> {
     match &message.content {
-        Some(Value::String(text)) => Ok(text.clone()),
+        Some(Value::String(text)) => Ok((text.clone(), Vec::new())),
         Some(Value::Array(parts)) => {
-            let mut out = String::new();
+            let mut text = String::new();
+            let mut images = Vec::new();
             for part in parts {
                 let object = part.as_object().ok_or_else(|| {
                     GatewayError::bad_request("tool content parts must be objects")
@@ -413,24 +425,32 @@ fn tool_content(message: &WireMessage) -> Result<String, GatewayError> {
                     .get("type")
                     .and_then(Value::as_str)
                     .ok_or_else(|| GatewayError::bad_request("content part requires `type`"))?;
-                if kind != "text" {
-                    return Err(GatewayError::bad_request(format!(
-                        "tool content only supports text parts, got `{kind}`"
-                    )));
+                match kind {
+                    "text" => {
+                        let value =
+                            object.get("text").and_then(Value::as_str).ok_or_else(|| {
+                                GatewayError::bad_request("text part requires `text`")
+                            })?;
+                        text.push_str(value);
+                    }
+                    "image_url" | "image" | "input_image" => {
+                        images.push(ContentBlock::Unsupported {
+                            media_type: kind.to_string(),
+                            data: part.clone(),
+                        });
+                    }
+                    other => {
+                        // Keep the turn alive: an unknown part must not turn a
+                        // tool result into a hard 400 the client cannot retry.
+                        text.push_str(&format!("[unsupported tool content part: {other}]"));
+                    }
                 }
-                let text = object
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| GatewayError::bad_request("text part requires `text`"))?;
-                out.push_str(text);
             }
-            Ok(out)
+            Ok((text, images))
         }
-        Some(Value::Null) | None => Err(GatewayError::bad_request(
-            "tool message requires string content",
-        )),
+        Some(Value::Null) | None => Ok((String::new(), Vec::new())),
         Some(_) => Err(GatewayError::bad_request(
-            "tool message content must be a string or text parts",
+            "tool message content must be a string or an array of parts",
         )),
     }
 }
@@ -674,5 +694,61 @@ impl super::wire::WireRequest for ChatCompletionRequest {
             exposed_model,
             chrono::Utc::now().timestamp(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_tool_result_with_an_image_splits_into_tool_plus_user() {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "shot", "arguments": "{}"}
+                }]},
+                {"role": "tool", "tool_call_id": "call_1", "content": [
+                    {"type": "text", "text": "screenshot:"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                ]}
+            ]
+        }))
+        .expect("request");
+        let chat = request
+            .to_chat_request("upstream", "req".into())
+            .expect("convert");
+        assert_eq!(chat.messages.len(), 3);
+        let tool = &chat.messages[1];
+        assert_eq!(tool.role, MessageRole::Tool);
+        assert!(matches!(tool.content[0], ContentBlock::ToolResult(_)));
+        let user = &chat.messages[2];
+        assert_eq!(user.role, MessageRole::User);
+        assert!(user.content.iter().any(|block| matches!(
+            block,
+            ContentBlock::Unsupported { media_type, .. } if media_type == "image_url"
+        )));
+    }
+
+    #[test]
+    fn a_text_only_tool_result_stays_a_single_message() {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                {"role": "tool", "tool_call_id": "call_1", "content": "42"}
+            ]
+        }))
+        .expect("request");
+        let chat = request
+            .to_chat_request("upstream", "req".into())
+            .expect("convert");
+        assert_eq!(chat.messages.len(), 1);
+        assert!(matches!(
+            chat.messages[0].content[0],
+            ContentBlock::ToolResult(_)
+        ));
     }
 }
