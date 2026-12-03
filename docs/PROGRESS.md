@@ -111,7 +111,12 @@
 - **实测**：管理页导入成功（账号 `JoyCode 28d04a946c633cc2`，状态有效）；
   `joycode-cn::GLM-5.3-agent` 非流式 0.9 s 返回 “pong”（17 in / 3 out），
   流式 1.1 s 正常分帧（含 reasoning_content delta）。
-- **能力边界**：额度上游不可达，保持 `unknown`；OAuth 不可用——客户端回调固定为
+- **额度（0.2.35 补齐）**：`get_newpoint_ide` 走同一个 HMAC 网关可读，
+  返回 `data.usageItems[]`（seat-package：total 10000 / used 237 / remain 9763，
+  团队版免费，有效期 2027-01-02）。多套餐求和为账号总额度，缺失一律 `unknown`。
+  `tokenUsage`（token 明细）需额外参数、`points_grant` 是领取写操作，均不接入
+  （后者按红线不做签到/领取）。
+- **能力边界**：OAuth 不可用——客户端回调固定为
   浏览器机器的 `127.0.0.1:<authPort>`，且网关 `login.rs` 只是占位（绑端口后即释放），
   没有回调服务。当前仅支持手工 pt_key 导入；若要走浏览器授权，需要 SSH 隧道加
   回调服务器，复杂度高于收益。
