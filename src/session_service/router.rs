@@ -325,6 +325,19 @@ impl SessionRouter {
         if let Ok(mut slot) = lease.failure.lock() {
             *slot = Some(error.kind);
         }
+        // A slow or unreachable upstream must not keep the whole conversation:
+        // drop the alias pin so the next turn can hash to a healthy target.
+        if matches!(error.kind, ErrorKind::Timeout | ErrorKind::Transport) {
+            let map_key = format!(
+                "{}:{}:{}",
+                lease.key.kind.as_str(),
+                lease.key.region.as_str(),
+                lease.key.client_session_id
+            );
+            if let Ok(mut map) = self.affinity.lock() {
+                map.remove(&map_key);
+            }
+        }
         match classify_session_failure(error) {
             SessionFailure::UpstreamSessionInvalid => {
                 if !matches!(&lease.held, HeldLease::Binding(_)) {

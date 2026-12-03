@@ -31,7 +31,10 @@ use super::region;
 
 const MAX_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cross-border WorkBuddy (Intl, and CN during a bad handshake) can sit far too
+/// long. A chat turn the client is waiting on must either answer or fail over,
+/// so cap the wait well under a typical client timeout.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const CLIENT_UA: &str = concat!("polygate/", env!("CARGO_PKG_VERSION"));
 
 /// Which upstream call the headers are for.

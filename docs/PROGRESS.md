@@ -276,3 +276,18 @@
   （codearts / workbuddy / qwenwork / joycode / teleagent + 文本 qoder 两行）。
 - **实测**：别名带图连发 4 次全部答 Green；日志落点覆盖 qwenwork / workbuddy /
   codearts / qoder-cn 等，qoder 在文本请求中仍正常。
+
+## §120 别名被慢目标拖死：超时换目标、丢粘性、降权（2026-12-03）
+
+- **现象**：会话反复报 `Chat Completions 失败：WorkBuddy request timed out`。
+- **证据**：`deepseek-v4.1.new-mix` 的 15 次 workbuddy-cn 请求里 6 次 >15 s，
+  p90 = 55 s，最慢 78 s；13:49 起会话被粘在 workbuddy-cn，每轮 20–55 s。
+- **三处根因**：
+  1. `dispatch` 的 `attempts` 是**全局**上限 3，别名有 10 个目标，前 3 个失败后
+     后面的健康目标根本不会被尝试（0.2.45 改为每目标独立计数）。
+  2. `Timeout`/`Transport` 在 `retry_same_target` 里不算可重试 → 直接抛给客户端；
+     现在这类错误 `break` 到下一个目标（不重试同一慢上游，避免 3×30 s）。
+  3. 粘性 pin 按 Provider 记在内存，慢目标被钉住后每轮都先撞超时；
+     `report_failure` 现在对 `Timeout`/`Transport` **丢弃该会话的 pin**。
+  另：workbuddy-cn 请求超时 30 s → 12 s；在 mix 里优先级降为 -1（兜底）。
+- **验证（0.2.46）**：混排连打 5 次延迟 0.5–1.9 s，无超时错误。

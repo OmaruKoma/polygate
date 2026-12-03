@@ -402,7 +402,10 @@ fn anthropic_error_response(err: &GatewayError) -> Response {
     response
 }
 
-const MAX_DISPATCH_ATTEMPTS: usize = 3;
+/// Per-target retry budget (same account, recoverable errors). It is NOT a
+/// global cap: an alias may list ten targets, and three failures on the first
+/// few must not stop the healthy ones from being tried.
+const MAX_TARGET_ATTEMPTS: usize = 3;
 /// A rate-limited pool (every account answered 429) is frequently just full,
 /// not broken: CodeArts closes a session slightly after the 60 s start window
 /// frees the slot, so an immediate retry hits the same wall. Rather than
@@ -559,7 +562,6 @@ async fn dispatch<W: WireRequest>(
         Capability::Chat
     };
     let mut excluded: Vec<String> = Vec::new();
-    let mut attempts = 0usize;
     let mut last_error: Option<GatewayError> = None;
     let mut final_log: Option<LogContext> = None;
 
@@ -575,8 +577,9 @@ async fn dispatch<W: WireRequest>(
                     continue;
                 }
             };
+            let mut attempts = 0usize;
             loop {
-                if attempts >= MAX_DISPATCH_ATTEMPTS {
+                if attempts >= MAX_TARGET_ATTEMPTS {
                     break;
                 }
                 attempts += 1;
@@ -734,7 +737,6 @@ async fn dispatch<W: WireRequest>(
             );
         if rate_limited && started.elapsed() < RATE_LIMIT_WAIT_BUDGET {
             excluded.clear();
-            attempts = 0;
             tokio::time::sleep(RATE_LIMIT_RETRY_DELAY).await;
             continue;
         }
@@ -816,6 +818,11 @@ fn exclude_account(excluded: &mut Vec<String>, account: Option<String>) {
 
 /// Failures that another *account* of the same provider may not share. A model
 /// mismatch is target-level: it moves to the next configured target instead.
+///
+/// Timeouts and transport failures deliberately return `false`: the inner loop
+/// then breaks out to the next target in the alias. Retrying the same slow
+/// cross-border upstream three times would burn 90 s while healthy targets sit
+/// later in the list.
 fn retry_same_target(error: &GatewayError) -> bool {
     matches!(
         error.kind,
