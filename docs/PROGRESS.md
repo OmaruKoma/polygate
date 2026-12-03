@@ -221,3 +221,14 @@
   降级为占位文本，不再 400。纯文本 tool 结果行为不变。
 - **实测**：同一个 `[text, image_url]` tool 结果，`joycode-cn::DeepSeek-V4.1-Flash-1017-agent`
   与 `deepseek-v4.1.new-mix` 别名均 200，正确答出蓝色。新增两个单测（924 全绿）。
+
+## §116 请求体上限接通（2026-12-03）
+
+- **历史报错**：对话记录里还有 `invalid request body: Failed to buffer the
+  request body: length limit exceeded` —— Axum 默认 2 MB，截图/长会话超限。
+- **根因**：`server.max_body_bytes`（默认 16 MB）配置存在但从未应用到 `/v1`
+  路由；`api::router` 没有 `DefaultBodyLimit`。
+- **修复（0.2.42）**：`ApiState` 增加 `max_body_bytes`，`router` 应用
+  `DefaultBodyLimit::max`，运行时使用配置值。
+- **实测**：3.26 MB 的请求（tool 结果内 900×900 噪声截图）经网关 200，
+  模型正确描述为噪点画面，耗时 3.7 s。

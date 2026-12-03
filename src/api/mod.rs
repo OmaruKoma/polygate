@@ -139,6 +139,9 @@ pub struct ApiState {
     storage: Option<crate::storage::Storage>,
     /// Browser origins allowed to call `/v1` from a page (`server.cors_origins`).
     cors_origins: Vec<String>,
+    /// Request body ceiling. Screenshot-heavy agent conversations exceed
+    /// Axum's 2 MB default, so the server setting is applied explicitly.
+    max_body_bytes: usize,
 }
 
 impl ApiState {
@@ -151,6 +154,7 @@ impl ApiState {
             routes: None,
             storage: None,
             cors_origins: Vec::new(),
+            max_body_bytes: 16 * 1024 * 1024,
         }
     }
 
@@ -158,6 +162,12 @@ impl ApiState {
     /// same-origin proxy. `*` allows any origin; the API key is still required.
     pub fn with_cors_origins(mut self, origins: Vec<String>) -> Self {
         self.cors_origins = origins;
+        self
+    }
+
+    /// Raise the body ceiling (`server.max_body_bytes`).
+    pub fn with_max_body_bytes(mut self, bytes: usize) -> Self {
+        self.max_body_bytes = bytes;
         self
     }
 
@@ -214,7 +224,9 @@ pub fn router(state: ApiState) -> Router {
         Some(layer) => app.layer(layer),
         None => app,
     };
-    app.with_state(state)
+    let limit = state.max_body_bytes;
+    app.layer(axum::extract::DefaultBodyLimit::max(limit))
+        .with_state(state)
 }
 
 /// `None` keeps the historical same-origin-only behaviour.

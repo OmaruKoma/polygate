@@ -158,6 +158,7 @@ impl Gateway {
         )
         .with_catalog_handle(catalog.clone())
         .with_cors_origins(config.server.cors_origins.clone())
+        .with_max_body_bytes(config.server.max_body_bytes)
         .with_router(router)
         .with_model_routes(model_routes, (*storage).clone());
 
