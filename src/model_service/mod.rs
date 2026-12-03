@@ -34,7 +34,7 @@ use crate::storage::{ModelRoutePatch, ModelRouteRow, NewModelRoute, Storage};
 /// not by model name: entries appear here only after a real request returned
 /// the right colour.
 pub fn verified_vision(kind: ProviderKind, region: Region, model: &str) -> bool {
-    use ProviderKind::{Officeace, Qoder, Teleagent, Workbuddy};
+    use ProviderKind::{Joycode, Officeace, Qoder, Teleagent, Workbuddy};
     use Region::{Cn, Intl};
     matches!(
         (kind, region, model),
@@ -60,6 +60,17 @@ pub fn verified_vision(kind: ProviderKind, region: Region, model: &str) -> bool 
             // heavy, so give it room in `max_tokens`. `chat-pro` answers 20041
             // (not a VLM) and `chat-flagship` rejects non-text content types.
             | (Teleagent, Cn, "chat-flash" | "chat-lite")
+            // JoyCode: all four catalogue entries that declare `vision` read a
+            // seven-segment "42" through the gateway (2026-12-03). DeepSeek and
+            // MiniMax need a generous `max_tokens` because they think first.
+            | (
+                Joycode,
+                Cn,
+                "Kimi-K3.1-agent"
+                    | "DeepSeek-V4.1-Flash-1017-agent"
+                    | "Qwen-3.8-Max-agent"
+                    | "MiniMax-M3-agent"
+            )
     )
 }
 

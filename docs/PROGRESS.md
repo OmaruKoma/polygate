@@ -154,3 +154,16 @@
   tool_calls 分片与 `finish_reason:"tool_calls"`；多轮 tool 结果回传后模型
   给出最终答案；temperature/top_p/stop/tool_choice 组合无 400。
 - **其余风险**：视觉仅目录声明未实测；pt_key 过期需手工重导；单账号并发上限未知。
+
+## §111 JoyCode 视觉实测（2026-12-03）
+
+- **方法**：经网关发真实图片——先 64×64 纯红 PNG 问主色，再用自绘七段数码管
+  “42”（140×80 PNG）问两位数字，全部非流式。
+- **结果（joycode-cn，0.2.37）**：
+  - Kimi-K3.1-agent：Red / “42”，约 2.5–4.2 s
+  - DeepSeek-V4.1-Flash-1017-agent：Red / “42”（`max_tokens` 需给足，800 会被
+    思考截断，2000 正常）
+  - Qwen-3.8-Max-agent：Red / “42”，1.8–4.0 s
+  - MiniMax-M3-agent：Red / “42”（思考以 `<think>` 形式写在正文里，需多给输出）
+- **结论**：目录里声明 `vision` 的四个 JoyCode 模型全部真实可看图；已加入
+  `model_service::verified_vision` 白名单。GLM-5.3-agent 无 vision 声明，未测。
