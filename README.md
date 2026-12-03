@@ -5,14 +5,14 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-5bc4b5" alt="License"></a>
   <img src="https://img.shields.io/badge/rust-1.85%2B-000?logo=rust&logoColor=white" alt="Rust">
-  <img src="https://img.shields.io/badge/version-0.2.16-5bc4b5" alt="Version">
-  <img src="https://img.shields.io/badge/tests-787%20passing-59bd91" alt="Tests">
+  <img src="https://img.shields.io/badge/version-0.2.42-5bc4b5" alt="Version">
+  <img src="https://img.shields.io/badge/tests-924%20passing-59bd91" alt="Tests">
   <img src="https://img.shields.io/badge/providers-10-5bc4b5" alt="Providers">
 </p>
 
 <p align="center">
-多 Provider 账号池 + Coding Agent API 网关<br>
-<sub>一个 10 MB 的 Rust 二进制，把 10 个上游的账号池变成三个标准接口。</sub>
+你代不过我你信吗 🤣<br>
+<sub>多 Provider 账号池 + Coding Agent API 网关 —— 一个 10 MB 的 Rust 二进制，把 10 个上游的账号池变成三个标准接口。</sub>
 </p>
 
 ---
