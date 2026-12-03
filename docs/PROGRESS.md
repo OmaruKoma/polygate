@@ -192,3 +192,18 @@
 - **别名实测**：红色图连发 4 次全部 “Red”；请求日志落点 qwenwork-cn、
   codearts-cn、joycode-cn ×2，qoder 未被选中。`/v1/models` 别名上报
   `vision:true`；文本请求仍走全部 9 个目标。
+
+## §114 启动空窗：模型发现改为并发 + 预算（2026-12-03）
+
+- **事故**：0.2.39 部署重启时，启动路径上的模型发现是串行阻塞的。workbuddy-cn
+  握手超时（约 50 s）把监听推迟，整体不可用约 65 s（18:26:56 SIGTERM →
+  18:28:01 监听），在途对话请求被掐断，客户端报一次错。
+- **修复（0.2.40）**：
+  - `ModelCatalog::discover_with_accounts_within`：各 Provider 并发探测
+    （`join_all`），每个 Provider 15 s 预算（`DISCOVERY_BUDGET`），超时记 WARN
+    并跳过，不再拖住监听。
+  - 管理端 `models/refresh` 用 60 s 预算在后台补全；启动后实测刷新得到 161 个模型。
+- **效果**：重启空窗从 65 s 降到 15 s（10:33:28 → 10:33:43）；
+  `workbuddy-intl` 首启超时缺目录，管理端刷新即补齐。
+- **待办**：若想进一步缩短，可把发现完全移到监听之后异步执行（当前仍等待
+  最慢 Provider 的预算上限）。

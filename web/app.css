@@ -444,6 +444,23 @@ td num, .tabular { font-variant-numeric: tabular-nums; }
 .badge.muted { color: var(--text-muted); }
 .badge.muted::before { background: var(--text-muted); }
 
+/* ------------------------------------------------------- quota progress bar */
+.quota { display: flex; flex-direction: column; gap: 5px; min-width: 132px; max-width: 210px; }
+.quota-head { display: flex; align-items: baseline; gap: 4px; font-variant-numeric: tabular-nums; }
+.quota-head .strong { font-weight: 600; }
+.quota-track {
+  height: 6px; border-radius: 999px; overflow: hidden;
+  background: color-mix(in srgb, var(--text-primary) 10%, transparent);
+}
+.quota-fill {
+  height: 100%; border-radius: 999px;
+  background: linear-gradient(90deg, var(--success), color-mix(in srgb, var(--success) 70%, var(--accent)));
+  transition: width .3s ease;
+}
+.quota-fill.warn { background: linear-gradient(90deg, var(--warning), color-mix(in srgb, var(--warning) 70%, var(--danger))); }
+.quota-fill.bad { background: linear-gradient(90deg, var(--danger), color-mix(in srgb, var(--danger) 70%, #000)); }
+.quota-note { font-size: 10.5px; color: var(--text-muted); }
+
 /* ------------------------------------------------------------------ forms */
 
 label { color: var(--text-secondary); }

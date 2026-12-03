@@ -35,6 +35,10 @@ pub struct ModelEntry {
     pub supports_vision: bool,
 }
 
+/// Startup discovery budget per provider. The listener waits for discovery,
+/// so this bounds how long one slow upstream can delay the gateway.
+pub const DISCOVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[derive(Debug, Clone, Default)]
 pub struct ModelCatalog {
     entries: Vec<ModelEntry>,
@@ -87,7 +91,23 @@ impl ModelCatalog {
         registry: &ProviderRegistry,
         accounts: &AccountService,
     ) -> Self {
-        let mut entries = Vec::new();
+        Self::discover_with_accounts_within(registry, accounts, DISCOVERY_BUDGET).await
+    }
+
+    /// Same as [`discover_with_accounts`], with an explicit overall budget.
+    /// Startup discovery blocks the listener, so a single slow upstream (a
+    /// cross-border WorkBuddy handshake, for example) must not delay the
+    /// gateway by tens of seconds. Providers that miss the deadline are
+    /// reported and left for the admin refresh, which runs without a clock.
+    pub async fn discover_with_accounts_within(
+        registry: &ProviderRegistry,
+        accounts: &AccountService,
+        budget: std::time::Duration,
+    ) -> Self {
+        // Providers are probed concurrently: startup blocks the listener, so the
+        // wall clock is the slowest provider, not the sum. Each probe keeps its
+        // own account selection and credential rotation.
+        let mut tasks = Vec::new();
         for info in registry.list_enabled() {
             let key = info.key();
             let Some(provider) = registry.get(&key) else {
@@ -96,79 +116,102 @@ impl ModelCatalog {
             if !provider.capabilities().model_discovery {
                 continue;
             }
-            let credential = if key.kind == ProviderKind::Mock {
-                Credential::from_value(serde_json::json!({}))
-            } else {
-                let Ok(mut available) = accounts.list_available(key.kind, key.region).await else {
-                    continue;
-                };
-                available.sort_by(|a, b| a.id.cmp(&b.id));
-                let Some(account) = available.into_iter().next() else {
-                    tracing::info!(
-                        provider = %info.id,
-                        "model discovery skipped: no dispatchable account"
-                    );
-                    continue;
-                };
-                let Ok(context) = accounts.authorization_context(&account.id).await else {
-                    tracing::info!(
-                        provider = %info.id,
-                        account = %account.id,
-                        "model discovery skipped: authorization context unavailable"
-                    );
-                    continue;
-                };
-                let Some(credential) = context.credential else {
-                    tracing::info!(
-                        provider = %info.id,
-                        account = %account.id,
-                        "model discovery skipped: account has no stored credential"
-                    );
-                    continue;
-                };
-                // Let an expiring credential rotate itself first: an STS token
-                // that died while the process was down would otherwise remove
-                // every model of that provider from the catalogue. This is the
-                // same path a real request takes, and the refreshed credential
-                // is persisted by the adapter.
-                let probe = ProviderContext {
-                    account_id: Some(account.id.clone()),
-                    credential_revision: context.credential_revision,
-                    ..Default::default()
-                };
-                let _ = provider.auth_status_with_context(&probe, &credential).await;
-                accounts
-                    .authorization_context(&account.id)
-                    .await
-                    .ok()
-                    .and_then(|fresh| fresh.credential)
-                    .unwrap_or(credential)
-            };
-            match provider.list_models(&credential).await {
-                Ok(models) => {
-                    if models.is_empty() {
-                        tracing::warn!(
-                            provider = %info.id,
-                            "model discovery returned no models"
-                        );
-                    }
-                    Self::push_models(&mut entries, key, models)
+            let id = info.id.clone();
+            let accounts = accounts.clone();
+            tasks.push(async move {
+                match Self::probe_provider(&provider, key, &id, &accounts, budget).await {
+                    Some(models) => (key, Some(models)),
+                    None => (key, None),
                 }
-                Err(err) => {
-                    // Name the provider and the reason: a silently missing
-                    // provider is the hardest kind of catalogue gap to explain.
-                    tracing::warn!(
-                        provider = %info.id,
-                        kind = ?err.kind,
-                        detail = %err.message,
-                        "model discovery failed"
-                    );
-                }
+            });
+        }
+        let mut entries = Vec::new();
+        for (key, models) in futures_util::future::join_all(tasks).await {
+            if let Some(models) = models {
+                Self::push_models(&mut entries, key, models);
             }
         }
         let mut catalog = Self::finish(entries);
         catalog.discovered_at = Some(chrono::Utc::now());
         catalog
+    }
+
+    async fn probe_provider(
+        provider: &crate::providers::ProviderRef,
+        key: ProviderKey,
+        id: &str,
+        accounts: &AccountService,
+        budget: std::time::Duration,
+    ) -> Option<Vec<crate::providers::UpstreamModel>> {
+        let credential = if key.kind == ProviderKind::Mock {
+            Credential::from_value(serde_json::json!({}))
+        } else {
+            let Ok(mut available) = accounts.list_available(key.kind, key.region).await else {
+                return None;
+            };
+            available.sort_by(|a, b| a.id.cmp(&b.id));
+            let Some(account) = available.into_iter().next() else {
+                tracing::info!(provider = %id, "model discovery skipped: no dispatchable account");
+                return None;
+            };
+            let Ok(context) = accounts.authorization_context(&account.id).await else {
+                tracing::info!(
+                    provider = %id,
+                    account = %account.id,
+                    "model discovery skipped: authorization context unavailable"
+                );
+                return None;
+            };
+            let Some(credential) = context.credential else {
+                tracing::info!(
+                    provider = %id,
+                    account = %account.id,
+                    "model discovery skipped: account has no stored credential"
+                );
+                return None;
+            };
+            // Let an expiring credential rotate itself first: an STS token that
+            // died while the process was down would otherwise remove every model
+            // of that provider from the catalogue.
+            let probe = ProviderContext {
+                account_id: Some(account.id.clone()),
+                credential_revision: context.credential_revision,
+                ..Default::default()
+            };
+            let _ = provider.auth_status_with_context(&probe, &credential).await;
+            accounts
+                .authorization_context(&account.id)
+                .await
+                .ok()
+                .and_then(|fresh| fresh.credential)
+                .unwrap_or(credential)
+        };
+        match tokio::time::timeout(budget, provider.list_models(&credential)).await {
+            Ok(Ok(models)) => {
+                if models.is_empty() {
+                    tracing::warn!(provider = %id, "model discovery returned no models");
+                }
+                Some(models)
+            }
+            Ok(Err(err)) => {
+                // Name the provider and the reason: a silently missing provider
+                // is the hardest kind of catalogue gap to explain.
+                tracing::warn!(
+                    provider = %id,
+                    kind = ?err.kind,
+                    detail = %err.message,
+                    "model discovery failed"
+                );
+                None
+            }
+            Err(_) => {
+                tracing::warn!(
+                    provider = %id,
+                    "model discovery exceeded the startup budget; refresh models                      from the admin panel to retry"
+                );
+                None
+            }
+        }
     }
 
     fn push_models(

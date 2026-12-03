@@ -530,7 +530,9 @@
             <td><span class="strong">${esc(row.kind)}</span></td>
             <td>${regionLabel(row.region)}</td>
             <td>${row.accounts}</td>
-            <td>${row.credits ? formatCredits(row.credits.remaining) : '<span class="badge muted">未知</span>'}</td>
+            <td>${row.credits
+              ? quotaText({ status: "known", unit: "credits", remaining: row.credits.remaining, total: row.credits.total })
+              : '<span class="badge muted">未知</span>'}</td>
             <td>${row.credits && row.credits.total !== null ? formatCredits(row.credits.total) : "—"}</td>
             <td>${row.unknown}</td>
           </tr>`,
@@ -1077,7 +1079,7 @@
       ["认证状态", `${authBadge(account.auth_status)} ${account.auth_checked_at ? `<span class="tiny">${fmtDate(account.auth_checked_at)}</span>` : ""}`],
       ["启用状态", account.enabled ? "已启用" : "已禁用"],
       ["凭据", account.credential?.present ? `已加密保存 · revision ${esc(account.credential.revision ?? "—")}` : "未授权"],
-      ["额度", quotaText(account.quota)],
+      ["额度", quotaText(account.quota, { detail: true })],
       ...(supportsCheckin(provider, account.region)
         ? [["最近签到", account.last_checkin ? esc(checkinStatus(account.last_checkin.status).label) : "暂无"]]
         : []),
@@ -1779,14 +1781,32 @@
     );
   }
 
-  function quotaText(quota) {
+  // Remaining-vs-total as a bar: the number alone hid how close an account is
+  // to exhausting its package. Unknown stays a badge, never 0%.
+  function quotaText(quota, options) {
     if (!quota) return '<span class="badge muted">未知</span>';
     if (quota.status === "unknown" || quota.remaining === null || quota.remaining === undefined) {
       return '<span class="badge muted">未知</span>';
     }
-    const unit = { credits: "积分", tokens: "tokens", requests: "次" }[quota.unit] || "未知单位";
-    const total = quota.total !== null && quota.total !== undefined ? ` / ${quota.total}` : "";
-    return `<span class="strong">${esc(quota.remaining)}${total}</span> <span class="tiny">${esc(unit)}</span>`;
+    const unit = { credits: "积分", tokens: "tokens", requests: "次" }[quota.unit] || "";
+    const total = typeof quota.total === "number" ? quota.total : null;
+    const ratio = total && total > 0 ? Math.max(0, Math.min(1, quota.remaining / total)) : null;
+    const tone = ratio === null ? "" : ratio >= 0.5 ? "" : ratio >= 0.2 ? " warn" : " bad";
+    const head =
+      `<div class="quota-head"><span class="strong">${esc(formatCredits(quota.remaining))}</span>` +
+      (total !== null ? `<span class="tiny">/ ${esc(formatCredits(total))}</span>` : "") +
+      (unit ? `<span class="tiny">${esc(unit)}</span>` : "") +
+      (ratio !== null ? `<span class="tiny">${Math.round(ratio * 100)}%</span>` : "") +
+      "</div>";
+    const track =
+      ratio !== null
+        ? `<div class="quota-track"><div class="quota-fill${tone}" style="width:${(ratio * 100).toFixed(1)}%"></div></div>`
+        : "";
+    const packages = quota.raw && Array.isArray(quota.raw.packages) ? quota.raw.packages : [];
+    const expire = options && options.detail && packages[0] && packages[0].expire
+      ? `<div class="quota-note">${esc(packages[0].expire)}</div>`
+      : "";
+    return `<div class="quota">${head}${track}${expire}</div>`;
   }
 
   const CHECKIN_LABELS = {

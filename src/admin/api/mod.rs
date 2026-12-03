@@ -320,8 +320,14 @@ pub async fn models(State(state): State<AdminState>) -> Response {
 /// while the process was down contributes no models, and only a restart fixed
 /// it before. The admin panel calls this instead.
 pub async fn refresh_models(State(state): State<AdminState>) -> Response {
-    let catalog =
-        crate::api::ModelCatalog::discover_with_accounts(&state.registry, &state.accounts).await;
+    // The admin refresh is interactive: it may wait longer than startup,
+    // which must not delay the listener.
+    let catalog = crate::api::ModelCatalog::discover_with_accounts_within(
+        &state.registry,
+        &state.accounts,
+        std::time::Duration::from_secs(60),
+    )
+    .await;
     let mut providers: Vec<Value> = Vec::new();
     for info in state.registry.list_enabled() {
         let key = info.key();
