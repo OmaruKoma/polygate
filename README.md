@@ -108,9 +108,9 @@ SQLite 持久化、账号调度、模型别名、请求日志与签到管理。�
 | Loomy（讯飞） | CN | 导入桌面端会话（14 天） | **LiveVerified** |
 | OfficeAce（华为 AgentArts） | CN | 华为云授权（PKCE + DPoP + STS） | **LiveVerified** |
 | Doubao（字节，含豆包工作） | CN | 导入桌面端登录态 + 设备三件套（device_id / web_id / fp） | experimental（**豆包工作 5 个第三方模型为实验性**） |
-| TeleAgent（中国电信星辰） | CN | 导入桌面端令牌（tenant:JWT）+ 设备标识 | experimental（Chat/SSE/模型/额度/签到已用真实账号实测） |
-| QwenWork（千问办公） | CN | 导入桌面端 OAuth 对（access + refresh） | experimental（Chat/SSE/模型/工具调用已用真实账号实测） |
-| JoyCode（京东科技） | CN | 导入桌面端 pt_key（`~/.joycode/auth.json`） | experimental（Chat/SSE/工具/视觉/额度已用真实账号实测） |
+| TeleAgent（中国电信星辰） | CN | 导入桌面端令牌（tenant:JWT）+ 设备标识 | **LiveVerified** |
+| QwenWork（千问办公） | CN | 导入桌面端 OAuth 对（access + refresh） | **LiveVerified** |
+| JoyCode（京东科技） | CN | 导入桌面端 pt_key（`~/.joycode/auth.json`） | **LiveVerified** |
 | TRAE（字节） | CN | 登录态 | MockVerified（无真实账号） |
 | Mock | — | 无 | 仅测试与本地演示 |
 

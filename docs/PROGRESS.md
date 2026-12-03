@@ -232,3 +232,14 @@
   `DefaultBodyLimit::max`，运行时使用配置值。
 - **实测**：3.26 MB 的请求（tool 结果内 900×900 噪声截图）经网关 200，
   模型正确描述为噪点画面，耗时 3.7 s。
+
+## §117 Provider 验证标签对齐实况（2026-12-03）
+
+- `verification` 只是配置里的手写标签（默认 `experimental`），代码不会按实测自动推断；
+  TeleAgent / QwenWork / JoyCode 接入时先写了 experimental，拿到真实账号端到端实测后
+  一直没回头改。
+- 依据已完成的实测（TeleAgent 模型/对话/SSE/额度/签到；QwenWork 两种方言/SSE/工具/额度；
+  JoyCode 对话/SSE/工具/视觉/额度），路由器配置与 README 均改为 `verified`；
+  Doubao（含 5 个实验性工作模型）保持 `experimental`。
+- 部署：配置经 `doctor` 校验（13 个 provider）、重启后 `/v1/models` 返回
+  joycode-cn / teleagent-cn / qwenwork-cn 均为 `verified`。
