@@ -271,6 +271,49 @@ pub async fn persist_workbuddy_login(
     Ok(account)
 }
 
+/// Import a TRAE session: the operator pastes the short-lived `Cloud-IDE-JWT`
+/// (the `Authorization` value from the running client) plus the device id.
+/// The live chat gateway authenticates on this session token, not on the
+/// refresh token that `ExchangeToken` returns, so this path stores it directly.
+pub async fn persist_trae_session(
+    state: &AdminState,
+    region: Region,
+    session_token: &str,
+    uid: &str,
+    machine_id: &str,
+    device_id: &str,
+    requested_name: Option<&str>,
+) -> Result<Account, GatewayError> {
+    let token = session_token.trim();
+    let uid = uid.trim();
+    if token.is_empty() || uid.is_empty() {
+        return Err(GatewayError::bad_request(
+            "TRAE session import needs both the session token and the user id",
+        ));
+    }
+    let credential = crate::providers::trae::credential::TraeCredential {
+        access_token: token.to_string(),
+        refresh_token: String::new(),
+        uid: uid.to_string(),
+        domain: region_suffix(region).to_string(),
+        api_host: String::new(),
+        machine_id: machine_id.trim().to_string(),
+        device_id: device_id.trim().to_string(),
+        enterprise_id: String::new(),
+        nickname: String::new(),
+        expires_at: 0,
+        region,
+    };
+    persist_trae_login(state, region, credential, requested_name).await
+}
+
+fn region_suffix(region: Region) -> &'static str {
+    match region {
+        Region::Cn => "trae.cn",
+        Region::Intl => "trae.ai",
+    }
+}
+
 pub async fn persist_trae_login(
     state: &AdminState,
     region: Region,

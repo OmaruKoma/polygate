@@ -39,7 +39,7 @@ pub const LOGIN_PATH: &str = "/authorization";
 pub const CLIENT_ID: &str = "en1oxy7wnw8j9n";
 pub const LOGIN_VERSION: &str = "1";
 pub const PLUGIN_VERSION: &str = "2.3.62834";
-pub const IDE_VERSION: &str = "0.1.52";
+pub const IDE_VERSION: &str = "1.107.1";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const CLIENT_UA: &str = concat!("polygate/", env!("CARGO_PKG_VERSION"));
@@ -120,9 +120,10 @@ impl TraeAuthClient {
                 "TRAE login callback URL must be http(s)",
             ));
         }
+        let trace_id = login_trace_id();
         Ok(TraeAuthStart {
-            auth_url: build_login_url(callback_url, machine_id, device_id),
-            login_trace_id: login_trace_id(machine_id, device_id),
+            auth_url: build_login_url(callback_url, machine_id, device_id, &trace_id),
+            login_trace_id: trace_id,
         })
     }
 
@@ -194,19 +195,21 @@ pub fn resolve_oauth_base(region: Region, api_host: &str) -> Result<String, Gate
     Ok(base.to_string())
 }
 
-/// `login_trace_id` = the last 16 characters of `machine_id + device_id`.
-/// TRAE echoes it as `loginTraceID` on the callback URL.
-pub fn login_trace_id(machine_id: &str, device_id: &str) -> String {
-    let combined = format!("{machine_id}{device_id}");
-    let chars: Vec<char> = combined.chars().collect();
-    let start = chars.len().saturating_sub(16);
-    chars[start..].iter().collect()
+/// `login_trace_id` is a fresh UUID, exactly as the desktop client builds it
+/// (`crypto.randomUUID`). TRAE echoes it back as `loginTraceID` on the callback
+/// URL so the gateway can tell which attempt a paste belongs to.
+pub fn login_trace_id() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 /// Build the official authorization URL. Query order follows the reference so
 /// the upstream sees the same parameter set.
-pub fn build_login_url(callback_url: &str, machine_id: &str, device_id: &str) -> String {
-    let trace_id = login_trace_id(machine_id, device_id);
+pub fn build_login_url(
+    callback_url: &str,
+    machine_id: &str,
+    device_id: &str,
+    trace_id: &str,
+) -> String {
     let machine = encode(machine_id);
     let device = encode(device_id);
     let callback = encode(callback_url);
@@ -493,23 +496,29 @@ mod tests {
 
     #[test]
     fn login_url_carries_the_supplied_identity() {
-        let url = build_login_url("http://127.0.0.1:8787/oauth/callback", MACHINE, DEVICE);
+        let trace = login_trace_id();
+        let url = build_login_url(
+            "http://127.0.0.1:8787/oauth/callback",
+            MACHINE,
+            DEVICE,
+            &trace,
+        );
         assert!(url.starts_with("https://www.trae.cn/authorization?"));
         assert!(url.contains("auth_from=solo"));
         assert!(url.contains(&format!("machine_id={MACHINE}")));
         assert!(url.contains(&format!("device_id={DEVICE}")));
         assert!(url.contains(&format!("x_machine_id={MACHINE}")));
         assert!(url.contains("auth_callback_url=http%3A%2F%2F127.0.0.1%3A8787%2Foauth%2Fcallback"));
-        assert!(url.contains(&format!(
-            "login_trace_id={}",
-            login_trace_id(MACHINE, DEVICE)
-        )));
+        assert!(url.contains(&format!("login_trace_id={trace}")));
     }
 
     #[test]
-    fn login_trace_is_the_last_sixteen_characters() {
-        assert_eq!(login_trace_id(MACHINE, DEVICE).len(), 16);
-        assert_eq!(login_trace_id("a", "b"), "ab");
+    fn login_trace_is_a_fresh_uuid_like_the_client() {
+        let first = login_trace_id();
+        let second = login_trace_id();
+        assert_eq!(first.len(), 36);
+        assert_eq!(first.matches('-').count(), 4);
+        assert_ne!(first, second);
     }
 
     #[test]

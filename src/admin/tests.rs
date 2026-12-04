@@ -2053,8 +2053,6 @@ fn workbuddy_poll_throttle_keeps_the_upstream_interval() {
 
 const TRAE_MACHINE: &str = "0123456789abcdef0123456789abcdef";
 const TRAE_DEVICE: &str = "fedcba9876543210fedcba9876543210";
-/// Last 16 characters of `machine_id + device_id`.
-const TRAE_TRACE: &str = "fedcba9876543210";
 
 async fn trae_oauth_server() -> Server {
     spawn_server(|request| {
@@ -2129,7 +2127,7 @@ async fn trae_login_requires_operator_supplied_device_identity() {
         Some(json!({
             "region": "cn",
             "name": "short id",
-            "machine_id": "abc",
+            "machine_id": "has space",
             "device_id": TRAE_DEVICE,
         })),
     )
@@ -2172,7 +2170,15 @@ async fn trae_paste_callback_completes_without_echoing_tokens() {
     let authorize_url = flow["authorize_url"].as_str().expect("authorize url");
     assert!(authorize_url.starts_with("https://www.trae.cn/authorization?"));
     assert!(authorize_url.contains("client_id=en1oxy7wnw8j9n"));
-    assert!(authorize_url.contains(&format!("login_trace_id={TRAE_TRACE}")));
+    // The trace is a fresh UUID per flow (the desktop client uses randomUUID),
+    // so read it back from the URL instead of pinning a constant.
+    let trace = authorize_url
+        .split("login_trace_id=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .expect("trace id")
+        .to_string();
+    assert_eq!(trace.len(), 36);
     assert!(authorize_url.contains(&format!("machine_id={TRAE_MACHINE}")));
     let flow_id = flow["flow_id"].as_str().expect("flow id").to_string();
 
@@ -2201,7 +2207,7 @@ async fn trae_paste_callback_completes_without_echoing_tokens() {
         &session,
         Method::POST,
         &format!("/admin/api/auth/trae/{flow_id}/complete"),
-        Some(json!({"url": trae_callback(TRAE_TRACE)})),
+        Some(json!({"url": trae_callback(&trace)})),
     )
     .await;
     assert_eq!(
@@ -2261,7 +2267,7 @@ async fn trae_paste_callback_completes_without_echoing_tokens() {
         .expect("flow row");
     assert_eq!(row.kind, "trae");
     assert_eq!(row.status, "succeeded");
-    assert_eq!(row.ticket_id, TRAE_TRACE);
+    assert_eq!(row.ticket_id, trace);
     assert!(!row.secrets_encrypted.contains(TRAE_MACHINE));
 
     let (status, _, list) = send(
@@ -2302,7 +2308,7 @@ async fn trae_callback_from_another_login_keeps_the_flow_pending() {
         &session,
         Method::POST,
         &format!("/admin/api/auth/trae/{flow_id}/complete"),
-        Some(json!({"url": trae_callback("0000000000000000")})),
+        Some(json!({"url": trae_callback("00000000-0000-4000-8000-000000000000")})),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

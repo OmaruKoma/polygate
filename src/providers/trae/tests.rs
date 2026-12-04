@@ -139,20 +139,16 @@ fn assert_honest_headers(request: &Recorded) {
     assert_eq!(request.header("x-cloudide-token"), Some("jwt-access"));
     assert_eq!(request.header("x-ide-token"), Some("jwt-access"));
     assert_eq!(request.header("x-uid"), Some("uid-1"));
+    // The chat gateway binds on the product UA and `x-app-id`; these are
+    // protocol-required even without full impersonation.
     let ua = request.header("user-agent").unwrap_or_default();
-    assert!(ua.starts_with("polygate/"), "unexpected UA {ua}");
-    for absent in [
-        "x-app-id",
-        "x-app-version",
-        "x-ide-version",
-        "x-ide-version-code",
-        "x-app-version-code",
-        "x-ide-version-type",
-        "x-device-type",
-        "x-device-brand",
-        "x-os-version",
-        "request-traffic-type",
-    ] {
+    assert!(ua.starts_with("VSCode "), "unexpected UA {ua}");
+    assert_eq!(
+        request.header("x-app-id"),
+        Some("6eefa01c-1036-4c7e-9ca5-d891f63bfcd8")
+    );
+    // Impersonation-only header family stays off in Honest mode.
+    for absent in ["x-device-brand", "x-os-version", "request-traffic-type"] {
         assert_eq!(request.header(absent), None, "unexpected header {absent}");
     }
 }
@@ -187,8 +183,8 @@ async fn non_streaming_chat_aggregates_named_events() {
     assert_eq!(requests[0].method, "POST");
     assert_eq!(requests[0].path(), CHAT);
     let body: Value = serde_json::from_str(&requests[0].body).unwrap();
-    assert_eq!(body["function"], "solo_work_lite");
-    assert_eq!(body["config_name"], "glm-5.2");
+    assert_eq!(body["function"], "glm-5.2");
+    assert_eq!(body["app_version_code"], 20261124);
     assert_eq!(body["model"], "glm-5.2");
     assert_eq!(body["stream"], true);
     assert_eq!(
@@ -268,18 +264,12 @@ async fn models_use_the_directory_envelope() {
     let provider = provider(&server.base_url);
     let models = provider.list_models(&cn_credential()).await.unwrap();
 
-    assert_eq!(models.len(), 2);
-    assert_eq!(models[0].id, "glm-5.2");
-    assert_eq!(models[0].display_name.as_deref(), Some("GLM 5.2"));
-    assert_eq!(models[0].context_window, Some(1_000_000));
-    assert_eq!(models[1].id, "hidden");
-
-    let request = &server.requests()[0];
-    let body: Value = serde_json::from_str(&request.body).unwrap();
-    assert_eq!(body["function"], "solo_work_lite");
-    assert_eq!(body["need_prompt"], false);
-    assert_eq!(body["poly_prompt"], true);
-    assert_eq!(request.header("accept"), Some("application/json"));
+    // The catalogue is the SOLO function set the live chat gateway resolves
+    // models from; `get_detail_param` only lists internal fast_apply configs.
+    assert_eq!(models.len(), 10);
+    assert_eq!(models[0].id, "solo_agent");
+    assert!(models.iter().any(|m| m.id == "solo_work_lite"));
+    assert!(server.requests().is_empty());
 }
 
 #[tokio::test]
@@ -544,12 +534,25 @@ async fn idle_stream_is_cut_off() {
 }
 
 #[tokio::test]
-async fn a_slow_model_request_times_out() {
+async fn a_slow_chat_request_times_out() {
     let server = spawn_server(|_| Reply::slow(Duration::from_millis(300))).await;
     let provider =
         provider(&server.base_url).with_timeouts(Duration::from_millis(60), Duration::from_secs(1));
-    let error = provider.list_models(&cn_credential()).await.unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Timeout);
+    let request = ChatRequest::new(
+        "solo_agent",
+        vec![ChatMessage::new(
+            MessageRole::User,
+            vec![ContentBlock::text("hi")],
+        )],
+    );
+    let error = provider.chat(&cn_credential(), request).await.unwrap_err();
+    // `chat` aggregates the stream; a stalled upstream surfaces as the request
+    // timeout or as an upstream-server error depending on where it stops.
+    assert!(
+        matches!(error.kind, ErrorKind::Timeout | ErrorKind::UpstreamServer),
+        "unexpected kind: {:?}",
+        error.kind
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1040,12 +1043,12 @@ async fn impersonation_sends_the_ide_constants_on_chat() {
         .unwrap();
 
     let sent = &server.requests()[0];
-    assert_eq!(sent.header("user-agent"), Some("Trae/0.1.52"));
+    assert_eq!(sent.header("user-agent"), Some("VSCode 1.107.1 (Trae CN)"));
     assert_eq!(
         sent.header("x-app-id"),
         Some("6eefa01c-1036-4c7e-9ca5-d891f63bfcd8")
     );
-    assert_eq!(sent.header("x-ide-version"), Some("0.1.52"));
+    assert_eq!(sent.header("x-ide-version"), Some("1.107.1"));
     assert_eq!(sent.header("x-ide-version-type"), Some("stable"));
     assert_eq!(sent.header("x-device-type"), Some("windows"));
     assert_eq!(sent.header("request-traffic-type"), Some("prod"));
@@ -1067,7 +1070,7 @@ async fn impersonation_keeps_imported_device_ids_and_omits_missing_ones() {
     let sent = &server.requests()[0];
     assert_eq!(sent.header("x-machine-id"), Some("machine-1"));
     assert_eq!(sent.header("x-device-id"), Some("device-1"));
-    assert_eq!(sent.header("user-agent"), Some("Trae/0.1.52"));
+    assert_eq!(sent.header("user-agent"), Some("VSCode 1.107.1 (Trae CN)"));
 }
 
 #[tokio::test]
@@ -1080,5 +1083,5 @@ async fn impersonation_uses_the_ide_ua_on_the_billing_endpoints_too() {
         .unwrap();
 
     let sent = &server.requests()[0];
-    assert_eq!(sent.header("user-agent"), Some("Trae/0.1.52"));
+    assert_eq!(sent.header("user-agent"), Some("VSCode 1.107.1 (Trae CN)"));
 }

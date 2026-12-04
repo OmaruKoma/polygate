@@ -359,6 +359,10 @@ pub fn router(state: AdminState) -> Router {
             post(api::import_joycode_session),
         )
         .route(
+            "/admin/api/auth/trae/session",
+            post(api::import_trae_session),
+        )
+        .route(
             "/admin/api/auth/codearts/start",
             post(api::start_codearts_auth),
         )

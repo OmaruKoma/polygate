@@ -56,10 +56,13 @@ impl AdminState {
                  (32 hex characters each); PolyGate does not generate device identities",
             ));
         };
-        if !is_hex32(&machine_id) || !is_hex32(&device_id) {
+        // The desktop client sends the telemetry machine id (64 hex chars) and
+        // the numeric device id, not a 32-hex pair. Require a safe opaque token,
+        // not a fixed length, or a real installation's ids are rejected.
+        if !is_token_safe(&machine_id) || !is_token_safe(&device_id) {
             return Err(GatewayError::new(
                 ErrorKind::BadRequest,
-                "machineId and deviceId must be 32 hexadecimal characters",
+                "machineId and deviceId must be the desktop client's opaque ids                  (letters/digits/dash/underscore only)",
             ));
         }
 
@@ -271,8 +274,14 @@ fn callback_trace(raw_url: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-fn is_hex32(value: &str) -> bool {
-    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+/// Accept the id shapes the real client uses: 64-hex machine ids, numeric or
+/// UUID device ids. Anything with spaces or query metacharacters is rejected.
+fn is_token_safe(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 /// Keep the flow pending for conditions a retry can recover from.
@@ -292,10 +301,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn device_ids_must_be_hex32() {
-        assert!(is_hex32("0123456789abcdef0123456789abcdef"));
-        assert!(!is_hex32("0123456789abcdef"));
-        assert!(!is_hex32("0123456789abcdef0123456789abcdeg"));
+    fn device_ids_accept_the_real_client_shapes() {
+        assert!(is_token_safe(
+            "33fe86e7c92be9577cde154dac94b8d45473038727c57add408bd5a9ad1e1da8"
+        ));
+        assert!(is_token_safe("4228095471807545"));
+        assert!(is_token_safe("f8533a97-ff0b-4e52-80ea-907ca4f34925"));
+        assert!(!is_token_safe("has space"));
+        assert!(!is_token_safe("a&b=c"));
+        assert!(!is_token_safe(""));
     }
 
     #[test]

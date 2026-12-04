@@ -36,7 +36,24 @@ use crate::protocol::{
     ToolCall, ToolChoice, Usage,
 };
 
-use super::region::DEFAULT_FUNCTION;
+/// The desktop client version-code the `llm_utils_chat` binding requires
+/// (`app_version_code`); the API rejects the call without it.
+pub const APP_VERSION_CODE: i64 = 20261124;
+
+/// Functions the client can drive `llm_utils_chat` with. The request's model
+/// id names the function; anything else is rejected instead of guessed.
+pub const CHAT_FUNCTIONS: &[&str] = &[
+    "solo_agent",
+    "solo_agent_lite",
+    "solo_agent_remote",
+    "solo_coder",
+    "solo_work_lite",
+    "solo_work_remote",
+    "solo_design_lite",
+    "solo_design_remote",
+    "personal_assistant",
+    "assistant",
+];
 
 pub fn build_body(request: &ChatRequest) -> Result<Value, GatewayError> {
     let model = request.model.trim();
@@ -47,9 +64,13 @@ pub fn build_body(request: &ChatRequest) -> Result<Value, GatewayError> {
     let tools = tools_to_upstream(&request.tools)?;
 
     let mut body = Map::new();
-    body.insert("function".into(), json!(DEFAULT_FUNCTION));
-    body.insert("config_name".into(), json!(model));
+    // The live gateway (2026-12-03) resolves the model from `function`; an
+    // empty function is rejected with `code 2001`. `app_version_code` is a
+    // required binding field (int64).
+    body.insert("function".into(), json!(model));
+    body.insert("app_version_code".into(), json!(APP_VERSION_CODE));
     body.insert("model".into(), json!(model));
+    body.insert("model_name".into(), json!(""));
     body.insert("stream".into(), json!(true));
     body.insert("messages".into(), Value::Array(messages));
     match &request.tool_choice {
@@ -348,8 +369,8 @@ mod tests {
             )],
         );
         let body = build_body(&request).unwrap();
-        assert_eq!(body["function"], DEFAULT_FUNCTION);
-        assert_eq!(body["config_name"], "glm-5.2");
+        assert_eq!(body["function"], "glm-5.2");
+        assert_eq!(body["app_version_code"], APP_VERSION_CODE);
         assert_eq!(body["model"], "glm-5.2");
         assert_eq!(body["stream"], true);
         assert_eq!(body["messages"][0]["role"], "system");

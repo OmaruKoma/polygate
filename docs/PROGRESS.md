@@ -291,3 +291,22 @@
      `report_failure` 现在对 `Timeout`/`Transport` **丢弃该会话的 pin**。
   另：workbuddy-cn 请求超时 30 s → 12 s；在 mix 里优先级降为 -1（兜底）。
 - **验证（0.2.46）**：混排连打 5 次延迟 0.5–1.9 s，无超时错误。
+
+## §121 TRAE 渠道按 3.4.28 新协议接入并实测（2026-12-04）
+
+- **触发**：本机 Trae CN 升级到 3.4.28（可执行 2.3.110868），带 Charles trace 抓包核对。
+- **协议差异（实测）**：
+  - 聊天仍 `POST https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat`，
+    **但必须带 `?app_id=1030602`**（绑定时 `expr_path=app_id`）。
+  - body 必须有 `function`（= 模型名）与 `app_version_code`(int64, `20261124`)；
+    `config_name` 字段会被拒（`4001 param is invalid`）。
+  - **User-Agent 必须是客户端 UA**（`VSCode 1.107.1 (Trae CN)` 等），
+    `polygate/…` 一律 `4001`。
+  - 认证需要 `Authorization: Cloud-IDE-JWT`+`x-ide-token`+`x-app-id`(等)；
+    可用的令牌是客户端 14 天型（`data.source=refresh_token`），8h `session` 型调不通。
+- **模型**：目录改为 10 个 SOLO `function`（solo_agent / solo_work_lite /
+  solo_design_remote / personal_assistant …）；`solo_coder` 该机型不可用。
+- **新增导入**：`POST /admin/api/auth/trae/session`（session JWT + uid + device id），
+  导入前先发一次真实 chat 探活。
+- **实测**：`solo_agent` 4.4s / `solo_work_lite` 24.5s 正常返回；流式 43 帧 +
+  [DONE]；额度 known 2099.07/2100（用户福利 1500 + 每月登录 500 等包）。

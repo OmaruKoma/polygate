@@ -34,7 +34,6 @@ use super::credential::TraeCredential;
 use super::error::classify_transport;
 use super::events::{SseDecoder, SseFrame, StreamTranslator};
 use super::http::TraeHttp;
-use super::models::{models_request_body, parse_catalog};
 use super::quota::{parse_pay_status, parse_usage, usage_request_body};
 use super::region;
 
@@ -558,11 +557,18 @@ impl Provider for TraeProvider {
     ) -> Result<Vec<UpstreamModel>, GatewayError> {
         let credential = self.credential(credential)?;
         self.ensure_usable(&credential)?;
-        let payload = self
-            .http
-            .post_json(&self.http.models_url(), &models_request_body(), &credential)
-            .await?;
-        parse_catalog(self.info.region, &payload)
+        // `get_detail_param` only answers the internal `fast_apply` configs; the
+        // chat gateway resolves the model from the SOLO `function` name instead
+        // (verified 2026-12-03). Catalogue the functions that actually chat.
+        Ok(crate::providers::trae::convert::CHAT_FUNCTIONS
+            .iter()
+            .map(|function| {
+                let mut model = UpstreamModel::new(*function);
+                model.context_window = Some(200_000);
+                model.max_output = Some(16_384);
+                model
+            })
+            .collect())
     }
 
     async fn chat(

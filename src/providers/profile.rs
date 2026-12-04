@@ -275,14 +275,16 @@ pub fn qoder_client_ip(address: Option<IpAddr>) -> Option<String> {
 // TRAE
 // ---------------------------------------------------------------------------
 
-pub const TRAE_IDE_VERSION: &str = "0.1.52";
-pub const TRAE_IDE_VERSION_CODE: &str = "20260811";
+pub const TRAE_IDE_VERSION: &str = "1.107.1";
+pub const TRAE_IDE_VERSION_CODE: &str = "20261124";
 pub const TRAE_APP_ID: &str = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8";
 pub const TRAE_DEVICE_BRAND: &str = "83DG";
 pub const TRAE_OS_VERSION: &str = "Windows 11 Pro";
 
 pub fn trae_ua() -> String {
-    format!("Trae/{TRAE_IDE_VERSION}")
+    // The chat gateway binds on this product UA; the plain `polygate/…` UA is
+    // rejected with `code 4001`. Verified 2026-12-03 against the live client.
+    format!("VSCode {TRAE_IDE_VERSION} (Trae CN)")
 }
 
 /// The static IDE identity. These are client constants, not device identity:
@@ -379,7 +381,7 @@ mod tests {
         assert!(headers
             .iter()
             .any(|(name, value)| *name == "X-App-Id" && value == TRAE_APP_ID));
-        assert_eq!(trae_ua(), "Trae/0.1.52");
+        assert_eq!(trae_ua(), "VSCode 1.107.1 (Trae CN)");
     }
 
     #[test]

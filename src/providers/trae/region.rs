@@ -16,6 +16,8 @@ use std::fmt;
 use crate::config::Region;
 
 pub const CHAT_PATH: &str = "/api/agent/v3/llm_utils_chat";
+/// Full chat path including the required product binding query.
+pub const CHAT_PATH_WITH_APP: &str = "/api/agent/v3/llm_utils_chat?app_id=1030602";
 pub const MODELS_PATH: &str = "/api/ide/v1/get_detail_param";
 pub const OAUTH_EXCHANGE_PATH: &str = "/cloudide/api/v3/trae/oauth/ExchangeToken";
 pub const OAUTH_USER_INFO_PATH: &str = "/cloudide/api/v3/trae/GetUserInfo";
@@ -24,6 +26,10 @@ pub const PAY_STATUS_PATH: &str = "/trae/api/v1/pay/ide_user_pay_status";
 pub const CHECKIN_STATUS_PATH: &str = "/trae/api/v2/ug/checkin_credits/status";
 pub const CHECKIN_CLAIM_PATH: &str = "/trae/api/v2/ug/checkin_credits/claim";
 pub const DEFAULT_FUNCTION: &str = "solo_work_lite";
+
+/// Product id the chat gateway binds the call to (`?app_id=`). The live
+/// gateway rejects `llm_utils_chat` without it (`binding: expr_path=app_id`).
+pub const APP_ID: &str = "1030602";
 
 #[derive(Debug)]
 pub struct TraeRealm {
@@ -67,7 +73,7 @@ pub fn realm(region: Region) -> &'static TraeRealm {
 
 impl TraeRealm {
     pub fn chat_url(&self, base: &str) -> String {
-        format!("{}{}", base.trim_end_matches('/'), CHAT_PATH)
+        format!("{}{}", base.trim_end_matches('/'), CHAT_PATH_WITH_APP)
     }
 
     pub fn models_url(&self, base: &str) -> String {
@@ -158,7 +164,7 @@ mod tests {
     fn urls_keep_the_configured_base() {
         assert_eq!(
             CN.chat_url("http://127.0.0.1:9/"),
-            "http://127.0.0.1:9/api/agent/v3/llm_utils_chat"
+            "http://127.0.0.1:9/api/agent/v3/llm_utils_chat?app_id=1030602"
         );
         assert_eq!(
             INTL.models_url("http://127.0.0.1:9"),

@@ -99,12 +99,12 @@ impl TraeHttp {
         self.identity
     }
 
-    /// The IDE UA once impersonating, the gateway UA otherwise.
+    /// The chat gateway binds the request to a product UA: `polygate/…` answers
+    /// `code 4001 the param is invalid` (verified 2026-12-03). Send the client
+    /// UA the protocol requires, independent of the identity switch.
     fn user_agent(&self) -> String {
-        match self.identity {
-            Identity::Impersonate => profile::trae_ua(),
-            Identity::Honest => CLIENT_UA.to_string(),
-        }
+        let _ = (self.identity, CLIENT_UA);
+        profile::trae_ua()
     }
 
     #[cfg(test)]
@@ -243,6 +243,27 @@ impl TraeHttp {
                 |_| GatewayError::auth_invalid("TRAE access token cannot be sent in a header"),
             )?,
         );
+        // The live chat gateway (2026-12-03) also authenticates on `x-ide-token`
+        // plus the product `x-app-id`; without them every call answers 1001.
+        if let Ok(value) = HeaderValue::from_str(&credential.access_token) {
+            headers.insert(HeaderName::from_static("x-ide-token"), value);
+        }
+        headers.insert(
+            HeaderName::from_static("x-app-id"),
+            HeaderValue::from_static("6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-app-version"),
+            HeaderValue::from_static("3.4.28"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-app-version-code"),
+            HeaderValue::from_static("20261124"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-device-type"),
+            HeaderValue::from_static("windows"),
+        );
         headers.insert(
             HeaderName::from_static("x-user-region"),
             HeaderValue::from_static(match self.region {
@@ -366,6 +387,24 @@ impl TraeHttp {
         );
         headers.insert(HeaderName::from_static("x-cloudide-token"), token.clone());
         headers.insert(HeaderName::from_static("x-ide-token"), token);
+        // The chat gateway authenticates on `x-app-id` (and friends); they are
+        // protocol-required, not optional impersonation, so always send them.
+        headers.insert(
+            HeaderName::from_static("x-app-id"),
+            HeaderValue::from_static("6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-app-version"),
+            HeaderValue::from_static("3.4.28"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-app-version-code"),
+            HeaderValue::from_static("20261124"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-device-type"),
+            HeaderValue::from_static("windows"),
+        );
         if self.identity.is_impersonating() {
             profile::apply(&mut headers, profile::trae_ide_headers());
         }

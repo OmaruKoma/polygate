@@ -1901,6 +1901,93 @@ pub async fn import_qwenwork_session(
 }
 
 // ---------------------------------------------------------------------------
+// TRAE session import
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct TraeSessionRequest {
+    /// The `Cloud-IDE-JWT …` value from the running Trae client's Authorization
+    /// header (short-lived, ~8 h). `session_token` is the raw JWT.
+    pub session_token: String,
+    /// User id (`data.id` in the JWT claims), e.g. `4308331603984217`.
+    pub uid: String,
+    #[serde(default)]
+    pub machine_id: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Import a TRAE session token and probe a chat call before storing anything.
+pub async fn import_trae_session(
+    State(state): State<AdminState>,
+    Json(request): Json<TraeSessionRequest>,
+) -> Response {
+    let token = request
+        .session_token
+        .trim()
+        .trim_start_matches("Cloud-IDE-JWT ")
+        .trim();
+    let uid = request.uid.trim().to_string();
+    if token.is_empty() || uid.is_empty() {
+        return json_error(&GatewayError::bad_request(
+            "paste the session JWT and the user id (data.id in the token claims)",
+        ));
+    }
+    let key = ProviderKey::new(ProviderKind::Trae, Region::Cn);
+    let Some(provider) = state.registry.get(&key) else {
+        return json_error(&GatewayError::new(
+            ErrorKind::NoCapacity,
+            "provider trae is not enabled in the configuration; add a [[providers]] block with kind = \"trae\" and restart",
+        ));
+    };
+    let candidate = crate::accounts::Credential::from_value(json!({
+        "access_token": token,
+        "refresh_token": "",
+        "uid": uid,
+        "domain": "trae.cn",
+        "api_host": "",
+        "machine_id": request.machine_id.clone().unwrap_or_default(),
+        "device_id": request.device_id.clone().unwrap_or_default(),
+        "enterprise_id": "",
+        "nickname": "",
+        "expires_at": 0,
+        "region": "cn",
+    }));
+    // A readable model list + a cheap chat call proves the session works.
+    let probe = crate::protocol::ChatRequest::new(
+        "solo_agent",
+        vec![crate::protocol::ChatMessage::new(
+            crate::protocol::MessageRole::User,
+            vec![crate::protocol::ContentBlock::text("ok")],
+        )],
+    );
+    if let Err(error) = provider.chat(&candidate, probe).await {
+        return json_error(&error);
+    }
+    match account::persist_trae_session(
+        &state,
+        Region::Cn,
+        token,
+        &uid,
+        request.machine_id.as_deref().unwrap_or_default(),
+        request.device_id.as_deref().unwrap_or_default(),
+        request.name.as_deref(),
+    )
+    .await
+    {
+        Ok(account) => json_ok(json!({
+            "account_id": account.id,
+            "name": account.name,
+            "external_id": account.external_id,
+            "restart_required": false,
+        })),
+        Err(error) => json_error(&error),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // JoyCode pt_key import
 // ---------------------------------------------------------------------------
 
