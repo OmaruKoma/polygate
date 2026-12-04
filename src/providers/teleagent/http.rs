@@ -308,6 +308,13 @@ fn code_error(code: i64, detail: &str) -> GatewayError {
             ErrorKind::AuthInvalid,
             format!("TeleAgent lost the user identity (40107){detail}"),
         ),
+        // Upstream bans the account on the chat endpoint while model-options
+        // still answers (verified 2026-12-04). Treat as a disabled account so
+        // it is cooled down instead of retried as a generic upstream error.
+        40109 => GatewayError::new(
+            ErrorKind::AccountDisabled,
+            format!("TeleAgent banned this account (40109 current user is banned){detail}"),
+        ),
         _ => GatewayError::new(
             ErrorKind::UpstreamServer,
             format!("TeleAgent returned code {code}{detail}"),
@@ -408,6 +415,13 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::AuthExpired);
         let error = classify_status(401, r#"{"code":"4001"}"#);
         assert_eq!(error.kind, ErrorKind::AuthInvalid);
+    }
+
+    #[test]
+    fn a_banned_code_becomes_account_disabled() {
+        let error = classify_status(502, r#"{"code":40109,"message":"current user is banned"}"#);
+        assert_eq!(error.kind, ErrorKind::AccountDisabled);
+        assert!(error.message.contains("banned"));
     }
 
     #[test]

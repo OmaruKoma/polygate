@@ -335,3 +335,14 @@
   parts 数组。新增单测 `an_image_travels_as_openai_parts`。
 - **实测**（网关）：`trae-cn::kimi-k3.1-pro` 带图请求 5.4s 答 “Yellow”。929 测试全绿。
 - **仍存**：`minimax-m4` 的 `2001 promo identity` 未解。
+
+## §124 TeleAgent 账号被封排查（0.2.58，2026-12-04）
+
+- **现象**：`teleagent-cn` 全部模型 chat 报 `40109 current user is banned`；
+  两个账号（2de7abee / 17ce54fc）都命中。
+- **排除并发**：单账号单请求、间隔 8 秒、逐个隔离测试仍封；客户端本身也不能对话。
+  同时 `model-options` 两个账号都 200（token 有效），所以**不是** token 失效、
+  **不是**并发 3 上限——是上游在 chat 维度把这两个账号整批风控封禁。
+- **改动**：`code_error` 新增 `40109 → AccountDisabled`（此前落到 UpstreamServer），
+  网关会冷却该账号、错误显示为“账号被封”而非泛化上游错误。930 测试全绿。
+- **结论**：账号已废，需换号或等解封；网关侧无解。
