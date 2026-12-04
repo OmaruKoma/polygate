@@ -136,7 +136,7 @@
       label: "TRAE",
       authPath: "trae",
       siteNote:
-        "将打开 TRAE 官方授权页面。需要填入与登录浏览器一致的 machineId / deviceId（32 位十六进制）；PolyGate 不会生成或伪造设备身份。授权完成后浏览器会停在一个提示页，把地址栏链接粘贴回本窗口即可完成绑定。",
+        "将打开 TRAE 官方授权页面。需要填入与本机 Trae 一致的 machineId / deviceId（telemetry.machineId 与 deviceId）；PolyGate 不会生成或伪造设备身份。授权完成后浏览器会停在一个提示页，把地址栏链接粘贴回本窗口即可完成绑定。",
       startLabel: "打开授权页面",
       successToast: "TRAE 账号授权成功",
       supportsCheckin: true,
@@ -692,8 +692,8 @@
              <p class="hint">在 <code>~/.joycode/auth.json</code> 取 <code>tokens.access_token</code>（与 refresh_token 相同）、<code>tenant</code>、<code>login_type</code>。不填可默认 JD / PIN_JD_CLOUD。</p>`
           : ""}
         ${provider.needsDeviceIds
-          ? `<label>machineId（32 位十六进制）<input id="flow-machine" maxlength="32" spellcheck="false" placeholder="与登录浏览器一致的 machineId"></label>
-             <label>deviceId（32 位十六进制）<input id="flow-device" maxlength="32" spellcheck="false" placeholder="与登录浏览器一致的 deviceId"></label>
+          ? `<label>machineId（客户端 machine id）<input id="flow-machine" maxlength="128" spellcheck="false" placeholder="Trae 的 telemetry.machineId，通常 64 位十六进制"></label>
+             <label>deviceId（客户端 device id）<input id="flow-device" maxlength="128" spellcheck="false" placeholder="Trae 的 deviceId，通常是纯数字"></label>
              <p class="hint">PolyGate 不会生成设备标识，也不会修改浏览器指纹；这两个值只随该账号凭据保存。</p>`
           : ""}
         ${provider.switchAccount
@@ -922,9 +922,11 @@
     if (provider.needsDeviceIds) {
       const machine = $("#flow-machine", modal).value.trim();
       const device = $("#flow-device", modal).value.trim();
-      const hex32 = /^[0-9a-fA-F]{32}$/;
-      if (!hex32.test(machine) || !hex32.test(device)) {
-        status.textContent = "machineId 与 deviceId 都必须是 32 位十六进制字符串。";
+      // The desktop client sends the 64-hex telemetry machine id and a numeric
+      // device id; only require opaque-token shape, matching the gateway.
+      const safeId = /^[A-Za-z0-9_-]{1,128}$/;
+      if (!safeId.test(machine) || !safeId.test(device)) {
+        status.textContent = "machineId 与 deviceId 只能包含字母、数字、- 和 _。";
         return;
       }
       body.machine_id = machine;
