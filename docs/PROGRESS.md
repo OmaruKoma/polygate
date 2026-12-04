@@ -310,3 +310,17 @@
   导入前先发一次真实 chat 探活。
 - **实测**：`solo_agent` 4.4s / `solo_work_lite` 24.5s 正常返回；流式 43 帧 +
   [DONE]；额度 known 2099.07/2100（用户福利 1500 + 每月登录 500 等包）。
+
+## §122 TRAE 接入真实模型（0.2.55，2026-12-04）
+
+- **协议关键**：`llm_utils_chat` 的请求体在客户端是加密的，但**明文 body 也能选模型**：
+  `function="solo_agent"` + `config_name=<模型名>` + `model_name=<模型名>__dev`。
+  实测不同 `config_name` → 不同 `provider_model_name`（`ep-...`），确实切模型。
+- **模型来源**：从本机 Trae 3.4.28 的 `state.vscdb`（`AI.agent.model.model_list_map`）
+  读出各 function 的可选模型，去重得 **35 个真实模型**（含上下文、多模态标记），
+  写入 `convert::TRAE_MODELS`；`list_models` 直接返回该表。
+- **实测**（网关）：`kimi-k3.1-pro` 4.6s / `glm-5.4` 2.2s / `qwen4-max` 2.0s 均返回 “ok”。
+- **已知限制**：
+  - `minimax-m4` 返回 `2001 missing new user promo request identity`（该模型有促销身份门槛，未解）。
+  - 视觉未接：adapter 目前拒绝 `image_url` 块（需扩展 convert 的图片转发，未验证上游接受格式）。
+  - `function` 用 `solo_agent` 通用；单独 `agent` function 反而 `4001`。

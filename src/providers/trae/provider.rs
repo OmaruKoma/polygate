@@ -557,15 +557,15 @@ impl Provider for TraeProvider {
     ) -> Result<Vec<UpstreamModel>, GatewayError> {
         let credential = self.credential(credential)?;
         self.ensure_usable(&credential)?;
-        // `get_detail_param` only answers the internal `fast_apply` configs; the
-        // chat gateway resolves the model from the SOLO `function` name instead
-        // (verified 2026-12-03). Catalogue the functions that actually chat.
-        Ok(crate::providers::trae::convert::CHAT_FUNCTIONS
+        // The 3.4.28 catalogue is the client's model list; each entry chats
+        // through `solo_agent` with `config_name`=name (verified 2026-12-04).
+        Ok(crate::providers::trae::convert::TRAE_MODELS
             .iter()
-            .map(|function| {
-                let mut model = UpstreamModel::new(*function);
-                model.context_window = Some(200_000);
+            .map(|(name, context, multimodal)| {
+                let mut model = UpstreamModel::new(*name);
+                model.context_window = Some(*context);
                 model.max_output = Some(16_384);
+                model.supports_vision = *multimodal;
                 model
             })
             .collect())

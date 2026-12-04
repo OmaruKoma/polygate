@@ -40,20 +40,49 @@ use crate::protocol::{
 /// (`app_version_code`); the API rejects the call without it.
 pub const APP_VERSION_CODE: i64 = 20261124;
 
-/// Functions the client can drive `llm_utils_chat` with. The request's model
-/// id names the function; anything else is rejected instead of guessed.
-pub const CHAT_FUNCTIONS: &[&str] = &[
-    "solo_agent",
-    "solo_agent_lite",
-    "solo_agent_remote",
-    "solo_coder",
-    "solo_work_lite",
-    "solo_work_remote",
-    "solo_design_lite",
-    "solo_design_remote",
-    "personal_assistant",
-    "assistant",
+/// Real Trae models (name, context, multimodal), read from the 3.4.28 client
+/// model list. The chat body selects one via `config_name`/`model_name`.
+pub const TRAE_MODELS: &[(&str, u64, bool)] = &[
+    ("Kuka-T", 1000000, true),
+    ("Doubao-Seed-2.1-Turbo", 256000, true),
+    ("Doubao-Seed-2.1-Pro", 1000000, true),
+    ("Doubao-Seed-Evolving", 1000000, true),
+    ("Doubao-Seed-Code", 256000, true),
+    ("glm-5.4", 1000000, true),
+    ("glm-5.3-flash", 1000000, true),
+    ("glm-5.3-flashx", 1000000, true),
+    ("glm-5.3", 1000000, false),
+    ("minimax-m4", 1000000, true),
+    ("deepseek-v4.1-flash", 1000000, true),
+    ("DeepSeek-V4-Pro-Official", 1000000, false),
+    ("kimi-k3.1-pro-highspeed", 1000000, true),
+    ("kimi-k3.1-pro", 1000000, true),
+    ("kimi-k3", 1000000, true),
+    ("mimo-v2.6-flash", 981504, true),
+    ("mimo-v2.6-pro", 981504, true),
+    ("minimax-m3.1-flash", 1000000, true),
+    ("minimax-m3", 1000000, true),
+    ("step-5-preview", 1000000, true),
+    ("qwen4-max", 1000000, true),
+    ("qwen3.8-flash", 1000000, true),
+    ("qwen3.8-max", 1000000, true),
+    ("Doubao-Seed-2.0-Code", 184000, true),
+    ("glm-5.1", 200000, false),
+    ("glm-5v-turbo", 200000, true),
+    ("glm-5", 200000, false),
+    ("DeepSeek-V4-Flash", 200000, false),
+    ("DeepSeek-V4-Pro", 200000, false),
+    ("kimi-k2.6", 200000, true),
+    ("kimi-k2.5", 200000, true),
+    ("minimax-m2.7", 200000, false),
+    ("qwen-3.6-plus", 200000, true),
+    ("qwen-3.5", 200000, true),
+    ("qwen-3.7-plus", 200000, true),
 ];
+
+/// Every model chats through the generic `solo_agent` function; the specific
+/// model rides on `config_name`/`model_name` (verified 2026-12-04).
+pub const CHAT_FUNCTION: &str = "solo_agent";
 
 pub fn build_body(request: &ChatRequest) -> Result<Value, GatewayError> {
     let model = request.model.trim();
@@ -64,13 +93,13 @@ pub fn build_body(request: &ChatRequest) -> Result<Value, GatewayError> {
     let tools = tools_to_upstream(&request.tools)?;
 
     let mut body = Map::new();
-    // The live gateway (2026-12-03) resolves the model from `function`; an
-    // empty function is rejected with `code 2001`. `app_version_code` is a
-    // required binding field (int64).
-    body.insert("function".into(), json!(model));
+    // A plaintext body selects a concrete model with `config_name` and
+    // `model_name` (`<name>__dev`); `function` stays the generic `solo_agent`.
+    // Verified 2026-12-04: different config_name → different provider_model_name.
+    body.insert("function".into(), json!(CHAT_FUNCTION));
     body.insert("app_version_code".into(), json!(APP_VERSION_CODE));
-    body.insert("model".into(), json!(model));
-    body.insert("model_name".into(), json!(""));
+    body.insert("config_name".into(), json!(model));
+    body.insert("model_name".into(), json!(format!("{model}__dev")));
     body.insert("stream".into(), json!(true));
     body.insert("messages".into(), Value::Array(messages));
     match &request.tool_choice {
@@ -369,9 +398,10 @@ mod tests {
             )],
         );
         let body = build_body(&request).unwrap();
-        assert_eq!(body["function"], "glm-5.2");
+        assert_eq!(body["function"], CHAT_FUNCTION);
         assert_eq!(body["app_version_code"], APP_VERSION_CODE);
-        assert_eq!(body["model"], "glm-5.2");
+        assert_eq!(body["config_name"], "glm-5.2");
+        assert_eq!(body["model_name"], "glm-5.2__dev");
         assert_eq!(body["stream"], true);
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(

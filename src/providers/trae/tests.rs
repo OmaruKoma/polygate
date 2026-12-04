@@ -183,9 +183,10 @@ async fn non_streaming_chat_aggregates_named_events() {
     assert_eq!(requests[0].method, "POST");
     assert_eq!(requests[0].path(), CHAT);
     let body: Value = serde_json::from_str(&requests[0].body).unwrap();
-    assert_eq!(body["function"], "glm-5.2");
+    assert_eq!(body["function"], "solo_agent");
     assert_eq!(body["app_version_code"], 20261124);
-    assert_eq!(body["model"], "glm-5.2");
+    assert_eq!(body["config_name"], "glm-5.2");
+    assert_eq!(body["model_name"], "glm-5.2__dev");
     assert_eq!(body["stream"], true);
     assert_eq!(
         body["messages"][0]["content"],
@@ -264,11 +265,10 @@ async fn models_use_the_directory_envelope() {
     let provider = provider(&server.base_url);
     let models = provider.list_models(&cn_credential()).await.unwrap();
 
-    // The catalogue is the SOLO function set the live chat gateway resolves
-    // models from; `get_detail_param` only lists internal fast_apply configs.
-    assert_eq!(models.len(), 10);
-    assert_eq!(models[0].id, "solo_agent");
-    assert!(models.iter().any(|m| m.id == "solo_work_lite"));
+    // The catalogue is the 3.4.28 client model list (35 entries).
+    assert_eq!(models.len(), 35);
+    assert!(models.iter().any(|m| m.id == "glm-5.4"));
+    assert!(models.iter().any(|m| m.id == "kimi-k3.1-pro"));
     assert!(server.requests().is_empty());
 }
 
