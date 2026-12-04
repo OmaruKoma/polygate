@@ -324,3 +324,14 @@
   - `minimax-m4` 返回 `2001 missing new user promo request identity`（该模型有促销身份门槛，未解）。
   - 视觉未接：adapter 目前拒绝 `image_url` 块（需扩展 convert 的图片转发，未验证上游接受格式）。
   - `function` 用 `solo_agent` 通用；单独 `agent` function 反而 `4001`。
+
+## §123 TRAE 视觉接出（0.2.56，2026-12-04）
+
+- **验证**：明文 body 直接用 OpenAI `image_url` parts 格式，上游接受并正确识图
+  （64×64 纯色图→“Blue”/“Yellow”；provider_model_name 不变，走 vision 模型）。
+  之前 adapter 主动拒绝图片块，是唯一障碍。
+- **修复**：`convert::message_to_upstream` 的 user/其他分支改用
+  `providers::openai_content`，文本保持字符串、含图时输出 `[{text},{image_url}]`
+  parts 数组。新增单测 `an_image_travels_as_openai_parts`。
+- **实测**（网关）：`trae-cn::kimi-k3.1-pro` 带图请求 5.4s 答 “Yellow”。929 测试全绿。
+- **仍存**：`minimax-m4` 的 `2001 promo identity` 未解。

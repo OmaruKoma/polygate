@@ -157,13 +157,6 @@ fn message_to_upstream(
     message: &ChatMessage,
     declared: &BTreeSet<String>,
 ) -> Result<Vec<Value>, GatewayError> {
-    for block in &message.content {
-        if let ContentBlock::Unsupported { media_type, .. } = block {
-            return Err(GatewayError::bad_request(format!(
-                "TRAE adapter cannot forward `{media_type}` content blocks"
-            )));
-        }
-    }
     let text: String = message
         .content
         .iter()
@@ -241,10 +234,15 @@ fn message_to_upstream(
                     "only an assistant message may declare tool calls",
                 ));
             }
-            Ok(vec![json!({
-                "role": role_name(role),
-                "content": [{"type": "text", "text": text}],
-            })])
+            // Text stays a plain string; when an image is present the message
+            // becomes the OpenAI part array the live gateway accepts
+            // (verified 2026-12-04: image_url parts answered the right colour).
+            let content = crate::providers::openai_content("TRAE", &message.content)?;
+            let content = match content {
+                Value::String(text) => json!([{"type": "text", "text": text}]),
+                other => other,
+            };
+            Ok(vec![json!({ "role": role_name(role), "content": content })])
         }
     }
 }
@@ -386,6 +384,25 @@ mod tests {
             .content
             .push(ContentBlock::ToolCall(ToolCall::new(id, "lookup", "{}")));
         message
+    }
+
+    #[test]
+    fn an_image_travels_as_openai_parts() {
+        let image = ContentBlock::Unsupported {
+            media_type: "image_url".into(),
+            data: json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}),
+        };
+        let request = ChatRequest::new(
+            "kimi-k3.1-pro",
+            vec![ChatMessage::new(
+                MessageRole::User,
+                vec![ContentBlock::text("color?"), image],
+            )],
+        );
+        let body = build_body(&request).unwrap();
+        let content = &body["messages"][0]["content"];
+        assert!(content.is_array(), "image turn must be a part array");
+        assert_eq!(content[1]["type"], "image_url");
     }
 
     #[test]
