@@ -48,7 +48,13 @@ fn help_lists_every_command() {
     let err = Cli::try_parse_from(["polygate", "--help"]).expect_err("help");
     assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
     let text = err.to_string();
-    for command in ["serve", "doctor", "config-example"] {
+    for command in [
+        "serve",
+        "doctor",
+        "config-example",
+        "import-lingxi",
+        "import-dumate",
+    ] {
         assert!(text.contains(command), "{command} missing from help");
     }
 }
@@ -73,6 +79,46 @@ fn parses_subcommands_and_global_options() {
 
     let cli = Cli::try_parse_from(["polygate", "config-example"]).expect("parse example");
     assert_eq!(cli.command, Command::ConfigExample);
+}
+
+#[test]
+fn parses_the_lingxi_import_command() {
+    let cli = Cli::try_parse_from([
+        "polygate",
+        "import-lingxi",
+        "--seed-file",
+        "seed.txt",
+        "--name",
+        "移动云电脑",
+    ])
+    .expect("parse import-lingxi");
+    match cli.command {
+        Command::ImportLingxi { seed_file, name } => {
+            assert_eq!(seed_file, PathBuf::from("seed.txt"));
+            assert_eq!(name.as_deref(), Some("移动云电脑"));
+        }
+        other => panic!("expected ImportLingxi, got {other:?}"),
+    }
+}
+
+#[test]
+fn parses_the_dumate_import_command() {
+    let cli = Cli::try_parse_from([
+        "polygate",
+        "import-dumate",
+        "--seed-file",
+        "dseed.txt",
+        "--name",
+        "DuMate 主号",
+    ])
+    .expect("parse import-dumate");
+    match cli.command {
+        Command::ImportDumate { seed_file, name } => {
+            assert_eq!(seed_file, PathBuf::from("dseed.txt"));
+            assert_eq!(name.as_deref(), Some("DuMate 主号"));
+        }
+        other => panic!("expected ImportDumate, got {other:?}"),
+    }
 }
 
 #[tokio::test]

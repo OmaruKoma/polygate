@@ -14,7 +14,9 @@ use tower::ServiceExt;
 use super::{router, ApiKeyAuth, ApiState};
 use crate::config::Region;
 use crate::model_service::{create_target, ModelRouteService};
-use crate::providers::{MockConfig, MockProvider, MockReply, ProviderRegistry, UpstreamModel};
+use crate::providers::{
+    FaultInjection, FaultMode, MockConfig, MockProvider, MockReply, ProviderRegistry, UpstreamModel,
+};
 use crate::storage::Storage;
 
 const KEY: &str = "routes-test-key";
@@ -27,12 +29,24 @@ struct RoutesApp {
 }
 
 async fn routes_app() -> RoutesApp {
-    let cn = Arc::new(MockProvider::new(MockConfig {
+    routes_app_with_cn("from-cn", None).await
+}
+
+async fn routes_app_with_cn_fault(fault: Option<FaultInjection>) -> RoutesApp {
+    routes_app_with_cn("from-cn", fault).await
+}
+
+async fn routes_app_with_cn(reply: &str, fault: Option<FaultInjection>) -> RoutesApp {
+    let mut cn_config = MockConfig {
         id: "mock-cn".into(),
         models: vec![UpstreamModel::new("shared")],
-        reply: MockReply::fixed("from-cn"),
+        reply: MockReply::fixed(reply),
         ..MockConfig::default()
-    }));
+    };
+    if let Some(fault) = fault {
+        cn_config = cn_config.with_fault(fault);
+    }
+    let cn = Arc::new(MockProvider::new(cn_config));
     let intl = Arc::new(MockProvider::new(MockConfig {
         id: "mock-intl".into(),
         region: Region::Intl,
@@ -221,6 +235,162 @@ async fn a_failing_target_falls_through_to_the_next_one() {
     .await;
     add_target(&harness, "fallback", "mock-intl", "shared", 0, Value::Null).await;
     let (status, body) = send(&harness.app, chat("fallback")).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let body: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        Value::String("from-intl".into())
+    );
+}
+
+#[tokio::test]
+async fn an_error_in_the_first_sse_frame_falls_through_to_the_next_target() {
+    // Qoder (112), JoyCode and Comate all accept the request, start the SSE
+    // body, and only then report a request-level refusal. The alias must not
+    // surface that frame to the client when a healthy target remains.
+    let harness = routes_app_with_cn_fault(Some(
+        FaultInjection::new(FaultMode::UpstreamServer).after_events(1),
+    ))
+    .await;
+    add_target(
+        &harness,
+        "mix-fallback",
+        "mock-cn",
+        "shared",
+        10,
+        Value::Null,
+    )
+    .await;
+    add_target(
+        &harness,
+        "mix-fallback",
+        "mock-intl",
+        "shared",
+        0,
+        Value::Null,
+    )
+    .await;
+
+    let body = json!({
+        "model": "mix-fallback",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": true,
+    });
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let (status, body) = send(&harness.app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8_lossy(&body);
+    assert!(!body.contains("upstream_error"), "{body}");
+    let text: String = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|frame| *frame != "[DONE]")
+        .filter_map(|frame| serde_json::from_str::<Value>(frame).ok())
+        .filter_map(|frame| {
+            frame["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(text, "from-intl");
+}
+
+#[tokio::test]
+async fn an_empty_completion_falls_through_to_the_next_target() {
+    // Qoder/JoyCode can answer HTTP 200 with a terminal frame and no content.
+    // Relaying that as success makes the client show an empty turn ("it just
+    // stopped"); the alias must try the next target instead.
+    let harness = routes_app_with_cn("", None).await;
+    add_target(
+        &harness,
+        "empty-fallback",
+        "mock-cn",
+        "shared",
+        10,
+        Value::Null,
+    )
+    .await;
+    add_target(
+        &harness,
+        "empty-fallback",
+        "mock-intl",
+        "shared",
+        0,
+        Value::Null,
+    )
+    .await;
+
+    let body = json!({
+        "model": "empty-fallback",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": true,
+    });
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let (status, body) = send(&harness.app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8_lossy(&body);
+    assert!(!body.contains("empty completion"), "{body}");
+    let text: String = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|frame| *frame != "[DONE]")
+        .filter_map(|frame| serde_json::from_str::<Value>(frame).ok())
+        .filter_map(|frame| {
+            frame["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(text, "from-intl");
+}
+
+#[tokio::test]
+async fn an_empty_non_streaming_completion_falls_through_to_the_next_target() {
+    let harness = routes_app_with_cn("", None).await;
+    add_target(
+        &harness,
+        "empty-json-fallback",
+        "mock-cn",
+        "shared",
+        10,
+        Value::Null,
+    )
+    .await;
+    add_target(
+        &harness,
+        "empty-json-fallback",
+        "mock-intl",
+        "shared",
+        0,
+        Value::Null,
+    )
+    .await;
+
+    let body = json!({
+        "model": "empty-json-fallback",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": false,
+    });
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let (status, body) = send(&harness.app, request).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let body: Value = serde_json::from_slice(&body).expect("json");
     assert_eq!(

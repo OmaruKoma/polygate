@@ -28,7 +28,7 @@ mod wire_tests;
 use std::sync::Arc;
 
 use axum::{
-    extract::{rejection::JsonRejection, Request, State},
+    extract::{rejection::JsonRejection, Extension, Request, State},
     http::{header, HeaderMap, HeaderValue, Method},
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse},
@@ -45,7 +45,7 @@ use crate::accounts::Credential;
 use crate::config::ProviderKind;
 use crate::error::{openai_error_body, ErrorKind, GatewayError};
 use crate::model_service::{ModelRouteService, ResolvedModel, RouteNeeds, RouteTarget};
-use crate::protocol::StreamEvent;
+use crate::protocol::{FinishReason, StreamEvent};
 use crate::providers::{Capability, ChatStream, ProviderContext, ProviderRegistry};
 use crate::security::{hash_token, verify_token};
 use crate::session_service::{RouteLease, SessionKey, SessionRouter};
@@ -60,43 +60,87 @@ pub use openai::ChatCompletionRequest;
 // Gateway API keys
 // ---------------------------------------------------------------------------
 
+/// Matched gateway key. `api_key_id` is `None` for config/env keys, which are
+/// accepted but not rows in the `api_keys` table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiKeyIdentity {
+    pub api_key_id: Option<String>,
+}
+
+#[derive(Clone)]
+struct ApiKeyEntry {
+    id: Option<String>,
+    hash: String,
+}
+
 /// Accepted gateway keys, stored as SHA-256 hashes.
+///
+/// Config/env keys are fixed at startup. Keys created from the admin panel live
+/// in SQLite and are folded in through [`ApiKeyAuth::set_dynamic`], so add and
+/// delete take effect without a restart.
 ///
 /// Comparison is constant time per key and does not short-circuit on a match,
 /// so verification time does not reveal which key matched.
 #[derive(Clone, Default)]
 pub struct ApiKeyAuth {
-    hashes: Arc<Vec<String>>,
+    config: Arc<Vec<ApiKeyEntry>>,
+    dynamic: Arc<parking_lot::RwLock<Vec<ApiKeyEntry>>>,
 }
 
 impl ApiKeyAuth {
     pub fn new(keys: impl IntoIterator<Item = String>) -> Result<Self, GatewayError> {
-        let mut hashes = Vec::new();
+        let mut config = Vec::new();
         for key in keys {
             let key = key.trim();
             if key.is_empty() {
                 return Err(GatewayError::config("gateway API keys must not be empty"));
             }
-            hashes.push(hash_token(key));
-        }
-        if hashes.is_empty() {
-            return Err(GatewayError::config(
-                "at least one gateway API key is required",
-            ));
+            config.push(ApiKeyEntry {
+                id: None,
+                hash: hash_token(key),
+            });
         }
         Ok(Self {
-            hashes: Arc::new(hashes),
+            config: Arc::new(config),
+            dynamic: Arc::new(parking_lot::RwLock::new(Vec::new())),
         })
     }
 
-    /// Constant-time verification against every configured key.
-    pub fn verify(&self, presented: &str) -> bool {
+    /// Replace the database-backed keys. Config/env keys are untouched.
+    pub fn set_dynamic(&self, keys: impl IntoIterator<Item = (String, String)>) {
+        *self.dynamic.write() = keys
+            .into_iter()
+            .map(|(id, hash)| ApiKeyEntry { id: Some(id), hash })
+            .collect();
+    }
+
+    /// How many keys can currently authenticate. Used to refuse deleting the
+    /// last usable key.
+    pub fn enabled_count(&self) -> usize {
+        self.config.len() + self.dynamic.read().len()
+    }
+
+    /// Match a presented key. The full list is always scanned, and the last
+    /// match is retained instead of returning early.
+    pub fn identify(&self, presented: &str) -> Option<ApiKeyIdentity> {
         if presented.is_empty() {
-            return false;
+            return None;
         }
-        self.hashes.iter().fold(false, |matched, hash| {
-            verify_token(presented, hash) | matched
-        })
+        let dynamic = self.dynamic.read();
+        let mut matched: Option<ApiKeyIdentity> = None;
+        for entry in self.config.iter().chain(dynamic.iter()) {
+            if verify_token(presented, &entry.hash) {
+                matched = Some(ApiKeyIdentity {
+                    api_key_id: entry.id.clone(),
+                });
+            }
+        }
+        matched
+    }
+
+    /// Boolean form used by tests and callers that do not need attribution.
+    pub fn verify(&self, presented: &str) -> bool {
+        self.identify(presented).is_some()
     }
 }
 
@@ -256,10 +300,18 @@ fn cors_layer(origins: &[String]) -> Option<CorsLayer> {
     )
 }
 
-async fn require_api_key(State(state): State<ApiState>, request: Request, next: Next) -> Response {
-    match presented_key(request.headers()) {
-        Some(key) if state.auth.verify(key) => next.run(request).await,
-        _ => error_response(&GatewayError::auth_invalid(
+async fn require_api_key(
+    State(state): State<ApiState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let identity = presented_key(request.headers()).and_then(|key| state.auth.identify(key));
+    match identity {
+        Some(identity) => {
+            request.extensions_mut().insert(identity);
+            next.run(request).await
+        }
+        None => error_response(&GatewayError::auth_invalid(
             "a valid gateway API key is required",
         )),
     }
@@ -333,6 +385,7 @@ async fn list_models(State(state): State<ApiState>) -> Response {
 
 async fn chat_completions(
     State(state): State<ApiState>,
+    Extension(identity): Extension<ApiKeyIdentity>,
     headers: HeaderMap,
     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Response {
@@ -345,7 +398,7 @@ async fn chat_completions(
             )))
         }
     };
-    match handle_wire(&state, &headers, request).await {
+    match handle_wire(&state, &identity, &headers, request).await {
         Ok(response) => response,
         Err(err) => error_response(&err),
     }
@@ -353,6 +406,7 @@ async fn chat_completions(
 
 async fn create_response(
     State(state): State<ApiState>,
+    Extension(identity): Extension<ApiKeyIdentity>,
     headers: HeaderMap,
     payload: Result<Json<responses::ResponsesRequest>, JsonRejection>,
 ) -> Response {
@@ -365,7 +419,7 @@ async fn create_response(
             )))
         }
     };
-    match handle_wire(&state, &headers, request).await {
+    match handle_wire(&state, &identity, &headers, request).await {
         Ok(response) => response,
         Err(err) => error_response(&err),
     }
@@ -373,6 +427,7 @@ async fn create_response(
 
 async fn create_message(
     State(state): State<ApiState>,
+    Extension(identity): Extension<ApiKeyIdentity>,
     headers: HeaderMap,
     payload: Result<Json<anthropic::AnthropicRequest>, JsonRejection>,
 ) -> Response {
@@ -385,7 +440,7 @@ async fn create_message(
             )))
         }
     };
-    match handle_wire(&state, &headers, request).await {
+    match handle_wire(&state, &identity, &headers, request).await {
         Ok(response) => response,
         Err(err) => anthropic_error_response(&err),
     }
@@ -412,10 +467,16 @@ const MAX_TARGET_ATTEMPTS: usize = 3;
 /// failing the client, wait out the remaining session TTL within this budget.
 const RATE_LIMIT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(40);
 const RATE_LIMIT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long a stream is sniffed for a request-level rejection before the
+/// response is committed. This is deliberately short: it is not a first-token
+/// timeout, so a slower model is never replaced and clients do not wait on
+/// headers for longer than this.
+const FIRST_PAYLOAD_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Shared pipeline for every wire API: validate → resolve model → dispatch.
 async fn handle_wire<W: WireRequest>(
     state: &ApiState,
+    identity: &ApiKeyIdentity,
     headers: &HeaderMap,
     request: W,
 ) -> Result<Response, GatewayError> {
@@ -435,6 +496,7 @@ async fn handle_wire<W: WireRequest>(
                     provider_kind: "unknown".into(),
                     region: None,
                     account_id: None,
+                    api_key_id: identity.api_key_id.clone(),
                     model_alias: request.model().to_string(),
                     upstream_model: String::new(),
                     api: request.api_name(),
@@ -447,7 +509,7 @@ async fn handle_wire<W: WireRequest>(
             return Err(error);
         }
     };
-    dispatch(state, headers, &request, &resolved, streaming).await
+    dispatch(state, identity, headers, &request, &resolved, streaming).await
 }
 
 async fn resolve_model(
@@ -545,6 +607,7 @@ fn route_needs(request: &ChatCompletionRequest) -> RouteNeeds {
 /// they are returned instead of duplicated.
 async fn dispatch<W: WireRequest>(
     state: &ApiState,
+    identity: &ApiKeyIdentity,
     headers: &HeaderMap,
     request: &W,
     resolved: &ResolvedModel,
@@ -625,6 +688,7 @@ async fn dispatch<W: WireRequest>(
                     provider_kind: target.provider.kind.as_str().to_string(),
                     region: Some(target.provider.region.as_str().to_string()),
                     account_id: route.as_ref().map(|route| route.account_id().to_string()),
+                    api_key_id: identity.api_key_id.clone(),
                     model_alias: resolved.exposed_id.clone(),
                     upstream_model: target.upstream_id.clone(),
                     api: request.api_name(),
@@ -650,6 +714,35 @@ async fn dispatch<W: WireRequest>(
                         .await
                     {
                         Ok(stream) => {
+                            // An upstream can accept the request (HTTP 200) and
+                            // then reject it in the first SSE frame: Qoder's
+                            // `{"code":"112"}` envelope, JoyCode's `error`
+                            // object, Comate's EXCEPTION frame. Headers are not
+                            // committed yet, so wait for the first content
+                            // event and fall over instead of relaying a
+                            // provider error to a client that asked for the
+                            // alias.
+                            let (prefix, stream) = match prefetch_first_payload(stream).await {
+                                Ok(Prefetch::Ready(prefix, stream))
+                                | Ok(Prefetch::Slow(prefix, stream)) => (prefix, stream),
+                                Err(error) => {
+                                    let account =
+                                        route.as_ref().map(|route| route.account_id().to_string());
+                                    let again = retry_same_target(&error);
+                                    fail_route(state, route, &error).await;
+                                    exclude_account(&mut excluded, account);
+                                    last_error = Some(error);
+                                    if again {
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            };
+                            let stream: ChatStream = if prefix.is_empty() {
+                                stream
+                            } else {
+                                Box::pin(stream::iter(prefix.into_iter().map(Ok)).chain(stream))
+                            };
                             let stream = match (state.router.clone(), route) {
                                 (Some(router), Some(route)) => leased_stream(stream, router, route),
                                 _ => stream,
@@ -680,6 +773,22 @@ async fn dispatch<W: WireRequest>(
                         .await
                     {
                         Ok(response) => {
+                            if is_empty_completion(&response) {
+                                let error = GatewayError::new(
+                                    ErrorKind::UpstreamServer,
+                                    "provider returned an empty completion",
+                                );
+                                let account =
+                                    route.as_ref().map(|route| route.account_id().to_string());
+                                let again = retry_same_target(&error);
+                                fail_route(state, route, &error).await;
+                                exclude_account(&mut excluded, account);
+                                last_error = Some(error);
+                                if again {
+                                    continue;
+                                }
+                                break;
+                            }
                             if let (Some(router), Some(route)) = (&state.router, route) {
                                 router.finish(route).await;
                             }
@@ -869,6 +978,125 @@ async fn fail_route(state: &ApiState, route: Option<RouteLease>, error: &Gateway
     if let (Some(router), Some(route)) = (&state.router, route) {
         router.report_failure(&route, error).await;
         router.finish(route).await;
+    }
+}
+
+/// True for events that carry model output. `Start`/`Usage` prove the
+/// transport works but not that the upstream accepted the *request*; a
+/// `Finish` without any output is handled separately as an empty completion.
+fn is_payload_event(event: &StreamEvent) -> bool {
+    matches!(
+        event,
+        StreamEvent::TextDelta { .. }
+            | StreamEvent::ReasoningDelta { .. }
+            | StreamEvent::ToolCallStart { .. }
+            | StreamEvent::ToolCallArgsDelta { .. }
+    )
+}
+
+/// A completed response with no text, reasoning or tool calls is not a usable
+/// answer even though its HTTP status is 200. Treat it like a target-level
+/// failure so an alias can try the next target; refusals and cancellations are
+/// real outcomes and are kept.
+fn is_empty_completion(response: &crate::protocol::ChatResponse) -> bool {
+    if matches!(
+        response.finish_reason,
+        FinishReason::ContentFilter | FinishReason::Cancelled
+    ) {
+        return false;
+    }
+    if !response.message.text_content().trim().is_empty() {
+        return false;
+    }
+    if response.message.tool_calls().next().is_some() {
+        return false;
+    }
+    !response.message.content.iter().any(|block| {
+        matches!(
+            block,
+            crate::protocol::ContentBlock::Reasoning { text } if !text.trim().is_empty()
+        )
+    })
+}
+
+/// Outcome of the short first-frame inspection.
+enum Prefetch {
+    /// A content event arrived; the prefix is replayed before the rest.
+    Ready(Vec<StreamEvent>, ChatStream),
+    /// The sniff budget expired with no content. The attempt proceeds as-is:
+    /// slow models must never be replaced just because they think for a while.
+    Slow(Vec<StreamEvent>, ChatStream),
+}
+
+/// Sniff at most [`FIRST_PAYLOAD_BUDGET`] for a request-level rejection.
+///
+/// A terminal error before any content becomes an ordinary dispatch error so
+/// the alias can move to the next target; `Start`/`Usage` are kept as a prefix.
+/// On budget expiry the attempt is returned untouched (prefix + remaining
+/// stream), so a slow first token is not mistaken for a failure and clients do
+/// not wait longer than the sniff window for response headers.
+///
+/// A stream that ends before any payload is treated as truncation: callers
+/// never saw a `Finish`, and a healthy provider always terminates explicitly.
+async fn prefetch_first_payload(stream: ChatStream) -> Result<Prefetch, GatewayError> {
+    prefetch_first_payload_within(stream, FIRST_PAYLOAD_BUDGET).await
+}
+
+async fn prefetch_first_payload_within(
+    mut stream: ChatStream,
+    budget: std::time::Duration,
+) -> Result<Prefetch, GatewayError> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut prefix = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(Prefetch::Slow(prefix, stream));
+        }
+        let next = match tokio::time::timeout(remaining, stream.next()).await {
+            Ok(next) => next,
+            Err(_) => return Ok(Prefetch::Slow(prefix, stream)),
+        };
+        match next {
+            Some(Ok(StreamEvent::Error { error })) => {
+                return Err(GatewayError::new(error.kind, error.message));
+            }
+            // A Finish before any content is an empty completion, not a
+            // successful answer: Qoder and JoyCode answer some request-level
+            // refusals with HTTP 200, a terminal frame and zero output. The
+            // client would render an empty turn ("it just stopped") with no
+            // error, so treat it as a target-level failure and fail over.
+            Some(Ok(StreamEvent::Finish { reason })) => {
+                // A content filter refusal or a client cancellation is a real
+                // outcome; retrying it elsewhere would either bypass the
+                // filter or duplicate work the caller stopped.
+                if matches!(
+                    reason,
+                    FinishReason::ContentFilter | FinishReason::Cancelled
+                ) {
+                    prefix.push(StreamEvent::Finish { reason });
+                    return Ok(Prefetch::Ready(prefix, stream));
+                }
+                return Err(GatewayError::new(
+                    ErrorKind::UpstreamServer,
+                    "provider returned an empty completion",
+                ));
+            }
+            Some(Ok(event)) => {
+                let payload = is_payload_event(&event);
+                prefix.push(event);
+                if payload {
+                    return Ok(Prefetch::Ready(prefix, stream));
+                }
+            }
+            Some(Err(error)) => return Err(error),
+            None => {
+                return Err(GatewayError::new(
+                    ErrorKind::UpstreamServer,
+                    "provider closed the stream before producing output",
+                ));
+            }
+        }
     }
 }
 

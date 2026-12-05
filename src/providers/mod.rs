@@ -34,7 +34,9 @@ mod tests;
 
 pub mod codearts;
 pub mod doubao;
+pub mod dumate;
 pub mod joycode;
+pub mod lingxi;
 pub mod loomy;
 pub mod officeace;
 pub mod profile;

@@ -17,7 +17,7 @@ use super::provider::LoomyProvider;
 
 const MODELS: &str = "/models";
 const CHAT: &str = "/chat/completions";
-const POINTS: &str = "/points/records";
+const POINTS: &str = "/api/workspace/auth/points-summary";
 
 fn credential() -> Credential {
     Credential::from_value(json!({
@@ -214,8 +214,10 @@ async fn points_become_a_credits_snapshot() {
     let server = spawn_server(|request| match request.path() {
         POINTS => Reply::json(
             200,
-            json!({"data": {"balance": 5500, "dailyBalance": 4976, "availableBalance": 10476}})
-                .to_string(),
+            json!({"success": true, "data": {"permanent": 5500, "daily": 4976,
+                "dailyCheckIn": {"status": "claimed", "amount": 5000,
+                    "businessDate": "2026-12-04", "resetsAt": "2026-12-04T16:00:00.000Z"}}})
+            .to_string(),
         ),
         _ => Reply::json(404, "{}"),
     })

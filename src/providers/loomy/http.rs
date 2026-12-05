@@ -30,6 +30,7 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 pub struct LoomyHttp {
     client: reqwest::Client,
     base: String,
+    workspace_base: String,
     timeout: Duration,
 }
 
@@ -46,15 +47,18 @@ impl LoomyHttp {
         Self {
             client,
             base: region::MODEL_BASE.to_string(),
+            workspace_base: region::WORKSPACE_BASE.to_string(),
             timeout: Duration::from_secs(region::REQUEST_TIMEOUT_SECONDS),
         }
     }
 
     /// Tests only: point the model gateway at one local mock server.
     pub fn with_base(client: reqwest::Client, base: impl Into<String>) -> Self {
+        let base = base.into().trim_end_matches('/').to_string();
         Self {
             client,
-            base: base.into().trim_end_matches('/').to_string(),
+            workspace_base: base.clone(),
+            base,
             timeout: Duration::from_secs(region::REQUEST_TIMEOUT_SECONDS),
         }
     }
@@ -104,21 +108,48 @@ impl LoomyHttp {
         self.send_json(request).await
     }
 
-    pub async fn get_points(
-        &self,
-        credential: &LoomyCredential,
-        page_size: u32,
-    ) -> Result<Value, GatewayError> {
-        let url = format!(
-            "{}?record_type=all&page_no=1&page_size={page_size}",
-            self.url(region::POINTS_PATH)
-        );
+    /// Read the points ledger from the workspace host (`auth/points-summary`).
+    pub async fn get_points(&self, credential: &LoomyCredential) -> Result<Value, GatewayError> {
+        let url = format!("{}{}", self.workspace_base, region::POINTS_SUMMARY_PATH);
         let request = self
             .client
             .get(&url)
-            .headers(self.headers(credential, "application/json"))
+            .headers(self.workspace_headers(credential))
             .timeout(Duration::from_secs(region::JSON_TIMEOUT_SECONDS));
         self.send_json(request).await
+    }
+
+    /// Claim today's login bonus. Idempotent per business date upstream.
+    pub async fn daily_check_in(
+        &self,
+        credential: &LoomyCredential,
+        business_date: &str,
+    ) -> Result<Value, GatewayError> {
+        let url = format!("{}{}", self.workspace_base, region::DAILY_CHECK_IN_PATH);
+        let request = self
+            .client
+            .post(&url)
+            .headers(self.workspace_headers(credential))
+            .json(&serde_json::json!({ "businessDate": business_date }))
+            .timeout(Duration::from_secs(region::JSON_TIMEOUT_SECONDS));
+        self.send_json(request).await
+    }
+
+    /// Workspace calls authenticate with the login session in `token` only
+    /// (a bearer head is ignored) and name the desktop client.
+    fn workspace_headers(&self, credential: &LoomyCredential) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Ok(value) = HeaderValue::from_str(&credential.session) {
+            headers.insert(HeaderName::from_static("token"), value);
+        }
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            HeaderName::from_static("x-loomy-client"),
+            HeaderValue::from_static(region::CLIENT_NAME),
+        );
+        headers.insert(USER_AGENT, HeaderValue::from_static(CLIENT_UA));
+        headers
     }
 
     pub async fn post_chat_json(

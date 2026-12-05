@@ -26,6 +26,11 @@ use crate::error::{redact_secrets, ErrorKind, GatewayError};
 const MAX_MESSAGE_CHARS: usize = 512;
 
 const DAILY_QUOTA_MARKERS: &[&str] = &["billing daily count exceeded"];
+/// The account ran out of credits / the plan does not cover the call. Qoder
+/// answers with a bare `pricingUrl` (observed as `code: 112`), which is a
+/// billing condition, not a bad request: the account must be rested and the
+/// conversation moved to a funded one.
+const PLAN_REQUIRED_MARKERS: &[&str] = &["pricingurl"];
 const SESSION_EXPIRED_MARKERS: &[&str] = &["token_expire"];
 const SESSION_DEAD_MARKERS: &[&str] = &["12153", "offline user session not found"];
 const PERMISSION_MARKERS: &[&str] = &[
@@ -97,6 +102,12 @@ pub fn classify_status(status: i64, body: &str) -> GatewayError {
         return with_status(GatewayError::new(
             ErrorKind::QuotaExhausted,
             public_message("Qoder daily billing limit reached", body),
+        ));
+    }
+    if contains_any(&lowered, PLAN_REQUIRED_MARKERS) {
+        return with_status(GatewayError::new(
+            ErrorKind::QuotaExhausted,
+            public_message("Qoder account has no quota for this model", body),
         ));
     }
     if let Some(wait) = queue_hint(body) {
@@ -428,6 +439,14 @@ mod tests {
             classify_http_status(403, DAILY_QUOTA).kind,
             ErrorKind::QuotaExhausted
         );
+    }
+
+    #[test]
+    fn a_pricing_refusal_is_quota_not_a_bad_request() {
+        // Observed 2026-12-04 from a Qoder CN account at 0 credits.
+        let body = r#"{"code":"112","message":"{\"pricingUrl\":\"https://qoder.com/pricing?client=qoder\"}"}"#;
+        let error = classify_envelope(200, body);
+        assert_eq!(error.kind, ErrorKind::QuotaExhausted);
     }
 
     #[test]

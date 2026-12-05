@@ -232,6 +232,18 @@ impl Scheduler {
         self.state.lock().accounts.remove(account_id);
     }
 
+    /// Whether an affinity pin may still use this account.
+    ///
+    /// [`Scheduler::select`] filters cooling accounts and known-exhausted
+    /// quotas; a pin that bypasses selection must apply the same filters, or a
+    /// conversation keeps returning to an account the pool already rejected.
+    pub async fn accepts_pin(&self, account_id: &str) -> bool {
+        if self.in_cooldown(account_id, Utc::now().timestamp()) {
+            return false;
+        }
+        self.quota_exclusion(account_id).await.is_none()
+    }
+
     /// Snapshot for the admin dashboard/accounts view.
     pub fn runtime(&self, account_id: &str) -> RuntimeSnapshot {
         let now = Utc::now().timestamp();

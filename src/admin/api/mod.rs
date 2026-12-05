@@ -14,6 +14,7 @@ use crate::config::{ProviderKind, Region};
 use crate::error::{ErrorKind, GatewayError};
 use crate::providers::{Capability, ProviderKey};
 use crate::quota::QuotaSnapshot;
+use crate::security::{generate_token, hash_token};
 
 use super::account;
 use super::{json_error, no_store, AdminState};
@@ -21,6 +22,13 @@ use super::{json_error, no_store, AdminState};
 // ---------------------------------------------------------------------------
 // Dashboard and read-only views
 // ---------------------------------------------------------------------------
+
+pub async fn alerts(State(state): State<AdminState>) -> Response {
+    match super::alerts::snapshot(&state, chrono::Utc::now()).await {
+        Ok(body) => json_ok(body),
+        Err(error) => json_error(&error),
+    }
+}
 
 pub async fn dashboard(State(state): State<AdminState>) -> Response {
     match dashboard_body(&state).await {
@@ -645,6 +653,10 @@ async fn checkins_body(state: &AdminState) -> Result<Value, GatewayError> {
                     | ProviderKind::Workbuddy
                     | ProviderKind::Officeace
                     | ProviderKind::Trae
+                    | ProviderKind::Teleagent
+                    | ProviderKind::Loomy
+                    | ProviderKind::Dumate
+                    | ProviderKind::Lingxi
                     | ProviderKind::Mock
             ),
             "last": latest.map(|run| json!({
@@ -723,6 +735,142 @@ async fn usage_body(state: &AdminState) -> Result<Value, GatewayError> {
         },
         "items": recent,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Gateway API keys
+// ---------------------------------------------------------------------------
+
+/// Refresh the in-memory accepted set from SQLite. Called after every create or
+/// delete so `/v1` stops accepting a revoked key immediately.
+async fn reload_api_keys(state: &AdminState) -> Result<(), GatewayError> {
+    let rows = state.storage.api_keys().list().await?;
+    state.key_auth.set_dynamic(
+        rows.into_iter()
+            .filter(|row| row.enabled)
+            .map(|row| (row.id, row.key_hash)),
+    );
+    Ok(())
+}
+
+pub async fn api_keys(State(state): State<AdminState>) -> Response {
+    match api_keys_body(&state).await {
+        Ok(body) => json_ok(body),
+        Err(error) => json_error(&error),
+    }
+}
+
+async fn api_keys_body(state: &AdminState) -> Result<Value, GatewayError> {
+    let rows = state.storage.api_keys().list().await?;
+    let stats = state.storage.api_keys().stats().await?;
+    let unattributed = state.storage.api_keys().unattributed().await?;
+    let by_id: std::collections::HashMap<&str, &crate::storage::ApiKeyStats> =
+        stats.iter().map(|item| (item.id.as_str(), item)).collect();
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let usage = by_id.get(row.id.as_str());
+            json!({
+                "id": row.id,
+                "name": row.name,
+                "prefix": row.prefix,
+                "enabled": row.enabled,
+                "created_at": row.created_at,
+                "requests": usage.map(|value| value.requests).unwrap_or(0),
+                "failures": usage.map(|value| value.failures).unwrap_or(0),
+                "input_tokens": usage.map(|value| value.input_tokens).unwrap_or(0),
+                "output_tokens": usage.map(|value| value.output_tokens).unwrap_or(0),
+                "last_used_at": usage.and_then(|value| value.last_used_at).or(row.last_used_at),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "items": items,
+        "config": {
+            "requests": unattributed.requests,
+            "failures": unattributed.failures,
+            "input_tokens": unattributed.input_tokens,
+            "output_tokens": unattributed.output_tokens,
+            "last_used_at": unattributed.last_used_at,
+        },
+        "enabled_keys": state.key_auth.enabled_count(),
+    }))
+}
+
+fn key_preview(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 16 {
+        return "••••••".into();
+    }
+    let head: String = chars.iter().take(10).collect();
+    let tail: String = chars.iter().skip(chars.len() - 4).collect();
+    format!("{head}…{tail}")
+}
+
+#[derive(Deserialize)]
+pub struct CreateApiKeyRequest {
+    pub name: String,
+}
+
+pub async fn create_api_key(
+    State(state): State<AdminState>,
+    Json(request): Json<CreateApiKeyRequest>,
+) -> Response {
+    let name = request.name.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        return json_error(&GatewayError::bad_request(
+            "key name must be 1..=64 characters",
+        ));
+    }
+    let key = generate_token("pgk-");
+    let prefix = key_preview(&key);
+    match state
+        .storage
+        .api_keys()
+        .insert(name, &hash_token(&key), &prefix)
+        .await
+    {
+        Ok(row) => {
+            if let Err(error) = reload_api_keys(&state).await {
+                let _ = state.storage.api_keys().delete(&row.id).await;
+                return json_error(&error);
+            }
+            // The only response that ever contains the plaintext.
+            json_ok(json!({
+                "key": key,
+                "item": {
+                    "id": row.id,
+                    "name": row.name,
+                    "prefix": row.prefix,
+                    "enabled": row.enabled,
+                    "created_at": row.created_at,
+                },
+            }))
+        }
+        Err(error) => json_error(&error),
+    }
+}
+
+pub async fn delete_api_key(State(state): State<AdminState>, Path(id): Path<String>) -> Response {
+    let Some(row) = (match state.storage.api_keys().find(&id).await {
+        Ok(row) => row,
+        Err(error) => return json_error(&error),
+    }) else {
+        return json_error(&GatewayError::bad_request("api key not found"));
+    };
+    if state.key_auth.enabled_count() <= 1 {
+        return json_error(&GatewayError::bad_request(
+            "cannot delete the last usable gateway key",
+        ));
+    }
+    match state.storage.api_keys().delete(&row.id).await {
+        Ok(true) => match reload_api_keys(&state).await {
+            Ok(()) => json_ok(json!({"deleted": true, "id": row.id})),
+            Err(error) => json_error(&error),
+        },
+        Ok(false) => json_error(&GatewayError::bad_request("api key not found")),
+        Err(error) => json_error(&error),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2057,6 +2205,129 @@ pub async fn import_joycode_session(
             "models": models.len(),
             "restart_required": false,
         })),
+        Err(error) => json_error(&error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lingxi seed import
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct LingxiSessionRequest {
+    /// The whole seed (`key=value` lines) exported from the desktop login.
+    pub seed: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Import a Lingxi access/refresh chain and probe the model catalogue before
+/// storing anything. The probe is read-only (no refresh), so a bad seed never
+/// reaches the DB and the desktop chain is not rotated.
+pub async fn import_lingxi_session(
+    State(state): State<AdminState>,
+    Json(request): Json<LingxiSessionRequest>,
+) -> Response {
+    let credential = match crate::providers::lingxi::LingxiCredential::from_seed(&request.seed) {
+        Ok(credential) => credential,
+        Err(error) => return json_error(&error),
+    };
+    let key = ProviderKey::new(ProviderKind::Lingxi, Region::Cn);
+    let Some(provider) = state.registry.get(&key) else {
+        return json_error(&GatewayError::new(
+            ErrorKind::NoCapacity,
+            "provider lingxi is not enabled in the configuration; add a [[providers]] block with kind = \"lingxi\" and restart",
+        ));
+    };
+    let candidate = crate::accounts::Credential::from_value(credential.to_json());
+    let models = match provider.list_models(&candidate).await {
+        Ok(models) if !models.is_empty() => models,
+        Ok(_) => {
+            return json_error(&GatewayError::new(
+                ErrorKind::NoCapacity,
+                "Lingxi returned an empty model catalogue for this seed",
+            ))
+        }
+        Err(error) => return json_error(&error),
+    };
+    match account::upsert_lingxi_credential(&state.accounts, &credential, request.name.as_deref())
+        .await
+    {
+        Ok((account, _)) => json_ok(json!({
+            "account_id": account.id,
+            "name": account.name,
+            "external_id": account.external_id,
+            "models": models.len(),
+            "restart_required": false,
+        })),
+        Err(error) => json_error(&error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DuMate bearer import
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct DumateSessionRequest {
+    /// The whole seed (`key=value` lines): access_token / account_id / device_id.
+    pub seed: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Import a DuMate gateway bearer and probe the model catalogue (read-only)
+/// before storing anything. A bad or expired bearer never reaches the DB.
+pub async fn import_dumate_session(
+    State(state): State<AdminState>,
+    Json(request): Json<DumateSessionRequest>,
+) -> Response {
+    let credential = match crate::providers::dumate::DumateCredential::from_seed(&request.seed) {
+        Ok(credential) => credential,
+        Err(error) => return json_error(&error),
+    };
+    let key = ProviderKey::new(ProviderKind::Dumate, Region::Cn);
+    let Some(provider) = state.registry.get(&key) else {
+        return json_error(&GatewayError::new(
+            ErrorKind::NoCapacity,
+            "provider dumate is not enabled in the configuration; add a [[providers]] block with kind = \"dumate\" and restart",
+        ));
+    };
+    let candidate = crate::accounts::Credential::from_value(credential.to_json());
+    let models = match provider.list_models(&candidate).await {
+        Ok(models) if !models.is_empty() => models,
+        Ok(_) => {
+            return json_error(&GatewayError::new(
+                ErrorKind::NoCapacity,
+                "DuMate returned an empty model catalogue for this bearer",
+            ))
+        }
+        Err(error) => return json_error(&error),
+    };
+    match account::upsert_dumate_credential(&state.accounts, &credential, request.name.as_deref())
+        .await
+    {
+        Ok(account) => {
+            // Prime the console quota so the account list shows points right
+            // away; DuMate has no check-in hook that would refresh it later.
+            let quota = match refresh_quota_for(&state, &account).await {
+                Ok(snapshot) => json!({
+                    "unit": snapshot.unit.as_str(),
+                    "total": snapshot.total,
+                    "remaining": snapshot.remaining,
+                    "unknown": snapshot.remaining.is_none(),
+                }),
+                Err(error) => json!({"unknown": true, "error": error.message}),
+            };
+            json_ok(json!({
+                "account_id": account.id,
+                "name": account.name,
+                "external_id": account.external_id,
+                "models": models.len(),
+                "quota": quota,
+                "restart_required": false,
+            }))
+        }
         Err(error) => json_error(&error),
     }
 }

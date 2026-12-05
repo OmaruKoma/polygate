@@ -19,6 +19,8 @@ pub struct NewRequestLog {
     pub provider_kind: String,
     pub region: Option<String>,
     pub account_id: Option<String>,
+    /// Database id of the managed gateway key; `None` for config/env keys.
+    pub api_key_id: Option<String>,
     pub model_alias: Option<String>,
     pub upstream_model: Option<String>,
     pub api: String,
@@ -37,6 +39,7 @@ pub struct RequestLog {
     pub provider_kind: String,
     pub region: Option<String>,
     pub account_id: Option<String>,
+    pub api_key_id: Option<String>,
     pub model_alias: Option<String>,
     pub upstream_model: Option<String>,
     pub api: String,
@@ -47,6 +50,17 @@ pub struct RequestLog {
     pub output_tokens: i64,
     pub latency_ms: i64,
     pub created_at: DateTime<Utc>,
+}
+
+/// Per-provider failure statistics over a window.
+#[derive(Debug, Clone)]
+pub struct ProviderLogStats {
+    pub provider: String,
+    pub requests: i64,
+    pub failures: i64,
+    pub avg_latency_ms: f64,
+    pub last_success_at: Option<DateTime<Utc>>,
+    pub last_failure_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -69,15 +83,16 @@ impl RequestLogRepo {
     pub async fn record(&self, log: &NewRequestLog) -> Result<(), GatewayError> {
         sqlx::query(
             "INSERT INTO request_logs (request_id, provider, provider_kind, region, account_id, \
-             model_alias, upstream_model, api, stream, http_status, error_category, \
+             api_key_id, model_alias, upstream_model, api, stream, http_status, error_category, \
              input_tokens, output_tokens, latency_ms, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&log.request_id)
         .bind(&log.provider)
         .bind(&log.provider_kind)
         .bind(&log.region)
         .bind(&log.account_id)
+        .bind(&log.api_key_id)
         .bind(&log.model_alias)
         .bind(&log.upstream_model)
         .bind(&log.api)
@@ -96,8 +111,8 @@ impl RequestLogRepo {
 
     pub async fn list_recent(&self, limit: i64) -> Result<Vec<RequestLog>, GatewayError> {
         let rows = sqlx::query(
-            "SELECT request_id, provider, provider_kind, region, account_id, model_alias, \
-             upstream_model, api, stream, http_status, error_category, input_tokens, \
+            "SELECT request_id, provider, provider_kind, region, account_id, api_key_id, \
+             model_alias, upstream_model, api, stream, http_status, error_category, input_tokens, \
              output_tokens, latency_ms, created_at FROM request_logs \
              ORDER BY id DESC LIMIT ?",
         )
@@ -140,11 +155,40 @@ impl RequestLogRepo {
         })
     }
 
+    /// Per-provider counts since `since`, for stability alerts. A provider with
+    /// no rows is absent from the result (not reported as healthy).
+    pub async fn provider_stats_since(
+        &self,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<ProviderLogStats>, GatewayError> {
+        let rows = sqlx::query(
+            "SELECT provider_kind AS provider, COUNT(*) AS requests,              COALESCE(SUM(CASE WHEN http_status >= 400 THEN 1 ELSE 0 END), 0) AS failures,              COALESCE(AVG(latency_ms), 0.0) AS avg_latency,              MAX(CASE WHEN http_status < 400 THEN created_at END) AS last_success,              MAX(CASE WHEN http_status >= 400 THEN created_at END) AS last_failure              FROM request_logs WHERE created_at >= ? GROUP BY provider_kind              ORDER BY provider_kind",
+        )
+        .bind(encode_ts(since))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let last_success: Option<String> = row.try_get("last_success").ok().flatten();
+            let last_failure: Option<String> = row.try_get("last_failure").ok().flatten();
+            out.push(ProviderLogStats {
+                provider: row.try_get("provider").map_err(storage_error)?,
+                requests: row.try_get("requests").map_err(storage_error)?,
+                failures: row.try_get("failures").map_err(storage_error)?,
+                avg_latency_ms: row.try_get("avg_latency").map_err(storage_error)?,
+                last_success_at: last_success.and_then(|raw| decode_ts(&raw).ok()),
+                last_failure_at: last_failure.and_then(|raw| decode_ts(&raw).ok()),
+            });
+        }
+        Ok(out)
+    }
+
     /// Most recent failed requests (status >= 400) for the dashboard.
     pub async fn list_failures(&self, limit: i64) -> Result<Vec<RequestLog>, GatewayError> {
         let rows = sqlx::query(
-            "SELECT request_id, provider, provider_kind, region, account_id, model_alias, \
-             upstream_model, api, stream, http_status, error_category, input_tokens, \
+            "SELECT request_id, provider, provider_kind, region, account_id, api_key_id, \
+             model_alias, upstream_model, api, stream, http_status, error_category, input_tokens, \
              output_tokens, latency_ms, created_at FROM request_logs \
              WHERE http_status >= 400 ORDER BY id DESC LIMIT ?",
         )
@@ -171,6 +215,7 @@ fn map_row(row: &sqlx::sqlite::SqliteRow) -> Result<RequestLog, GatewayError> {
         provider_kind: row.try_get("provider_kind").map_err(storage_error)?,
         region: row.try_get("region").map_err(storage_error)?,
         account_id: row.try_get("account_id").map_err(storage_error)?,
+        api_key_id: row.try_get("api_key_id").map_err(storage_error)?,
         model_alias: row.try_get("model_alias").map_err(storage_error)?,
         upstream_model: row.try_get("upstream_model").map_err(storage_error)?,
         api: row.try_get("api").map_err(storage_error)?,

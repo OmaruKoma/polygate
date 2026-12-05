@@ -7,9 +7,13 @@
 //! `choices[0].message` object. All models also return `reasoning_content`.
 //!
 //! Deliberate omissions:
-//! * no `stream_options` — the upstream already emits a trailing usage frame;
-//! * assistant `reasoning_content` is observed on responses and never sent back
-//!   as an input field.
+//! * no `stream_options` — the upstream already emits a trailing usage frame.
+//!
+//! Assistant `reasoning_content` is replayed when the client kept it. JoyCode's
+//! thinking models reject a follow-up turn whose assistant history dropped the
+//! prior reasoning ("The reasoning_content in the thinking mode must be passed
+//! back to the API", observed 2026-12-04), so the field is part of the request
+//! contract rather than a response-only artifact.
 
 use serde_json::{json, Map, Value};
 
@@ -89,6 +93,14 @@ fn messages_to_upstream(messages: &[ChatMessage]) -> Result<Vec<Value>, GatewayE
                         _ => None,
                     })
                     .collect();
+                let reasoning: String = message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Reasoning { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
                 let calls: Vec<&ToolCall> = message.tool_calls().collect();
                 let mut object = Map::new();
                 object.insert("role".into(), json!("assistant"));
@@ -96,6 +108,9 @@ fn messages_to_upstream(messages: &[ChatMessage]) -> Result<Vec<Value>, GatewayE
                     object.insert("name".into(), json!(name));
                 }
                 object.insert("content".into(), json!(text));
+                if !reasoning.is_empty() {
+                    object.insert("reasoning_content".into(), json!(reasoning));
+                }
                 if !calls.is_empty() {
                     let calls: Vec<Value> = calls
                         .iter()
@@ -310,6 +325,38 @@ mod tests {
         assert_eq!(calls[0].id, "call_1");
         assert_eq!(calls[0].name, "get_weather");
         assert_eq!(calls[0].arguments, "{\"city\": \"Beijing\"}");
+    }
+
+    #[test]
+    fn assistant_reasoning_is_replayed_in_thinking_mode() {
+        let request = ChatRequest::new(
+            "DeepSeek-V4.1-Flash-1017-agent",
+            vec![ChatMessage::new(
+                MessageRole::Assistant,
+                vec![
+                    ContentBlock::reasoning("checked the file"),
+                    ContentBlock::text("done"),
+                ],
+            )],
+        );
+        let body = build_body(&request, true).expect("body");
+        assert_eq!(body["messages"][0]["reasoning_content"], "checked the file");
+        assert_eq!(body["messages"][0]["content"], "done");
+    }
+
+    #[test]
+    fn a_tool_call_turn_keeps_its_reasoning() {
+        let mut message = ChatMessage::new(
+            MessageRole::Assistant,
+            vec![ContentBlock::reasoning("need the weather")],
+        );
+        message.content.push(ContentBlock::ToolCall(ToolCall::new(
+            "call_1", "weather", "{}",
+        )));
+        let request = ChatRequest::new("DeepSeek-V4.1-Flash-1017-agent", vec![message]);
+        let body = build_body(&request, true).expect("body");
+        assert_eq!(body["messages"][0]["reasoning_content"], "need the weather");
+        assert_eq!(body["messages"][0]["tool_calls"][0]["id"], "call_1");
     }
 
     #[test]

@@ -18,3 +18,12 @@ web/dist
 tools/doubao-account*.json
 tools/teleagent-account*.json
 tools/qwenwork-account*.json
+tools/comate-account*.json
+tools/loomy-account*.json
+tools/polygate-session.json
+
+# Extracted Lingxi access/refresh seed (plaintext tokens); never commit.
+tools/lingxi-seed*.txt
+
+# Local scratch (reverse-engineering extracts); never commit.
+/.scratch

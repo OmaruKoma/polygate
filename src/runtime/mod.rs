@@ -31,9 +31,9 @@ use crate::admin::{self, AdminState};
 use crate::api::{self, ApiKeyAuth, ApiState, ModelCatalog};
 use crate::checkin::{
     AuthRefreshHook, AuthRefreshRequest, CheckinExecutor, CheckinScheduler, CheckinService,
-    CodeArtsCheckinExecutor, MockCheckinExecutor, OfficeAceCheckinExecutor, QoderCheckinExecutor,
-    QuotaRefreshHook, QuotaRefreshRequest, RoutingCheckinExecutor, TraeCheckinExecutor,
-    WorkbuddyCheckinExecutor,
+    CodeArtsCheckinExecutor, DumateCheckinExecutor, LingxiCheckinExecutor, LoomyCheckinExecutor,
+    MockCheckinExecutor, OfficeAceCheckinExecutor, QoderCheckinExecutor, QuotaRefreshHook,
+    QuotaRefreshRequest, RoutingCheckinExecutor, TraeCheckinExecutor, WorkbuddyCheckinExecutor,
 };
 use crate::config::{Config, ProviderConfig, ProviderKind, Region};
 use crate::error::{ErrorKind, GatewayError};
@@ -81,11 +81,6 @@ impl Gateway {
         config.prepare_dirs()?;
 
         let keys = config.gateway_keys();
-        if keys.is_empty() {
-            return Err(GatewayError::config(
-                "no gateway API key configured; set POLYGATE_API_KEY or auth.api_keys (minimum 16 characters)",
-            ));
-        }
 
         // Fail on an unusable master key now instead of on the first credential
         // write. The key value never reaches a log line or error message.
@@ -94,6 +89,23 @@ impl Gateway {
         let storage = Arc::new(
             Storage::open_url(&config.database.url, config.database.max_connections).await?,
         );
+        // Config/env keys are the break-glass path. Keys created from the
+        // panel live in SQLite and are refreshed on every CRUD request.
+        let api_auth = Arc::new(ApiKeyAuth::new(keys)?);
+        let persisted = storage
+            .api_keys()
+            .list()
+            .await?
+            .into_iter()
+            .filter(|row| row.enabled)
+            .map(|row| (row.id, row.key_hash))
+            .collect::<Vec<_>>();
+        api_auth.set_dynamic(persisted);
+        if api_auth.enabled_count() == 0 {
+            return Err(GatewayError::config(
+                "no gateway API key configured; set POLYGATE_API_KEY or auth.api_keys, or create one from the admin panel (minimum 16 characters)",
+            ));
+        }
         let accounts = AccountService::new((*storage).clone(), Arc::clone(&secret_box));
         // M13: CodeArts-derived session limits, applied per downstream session.
         let sessions = SessionBindingService::new(
@@ -154,7 +166,7 @@ impl Gateway {
         let state = ApiState::new(
             Arc::clone(&registry),
             ModelCatalog::default(),
-            ApiKeyAuth::new(keys)?,
+            (*api_auth).clone(),
         )
         .with_catalog_handle(catalog.clone())
         .with_cors_origins(config.server.cors_origins.clone())
@@ -183,6 +195,7 @@ impl Gateway {
                 secret_box,
             );
             admin_state.scheduler = scheduler.clone();
+            admin_state.key_auth = api_auth;
             app = app.merge(admin::router(admin_state));
         }
         info!(address = %addr, "gateway listening");
@@ -593,6 +606,59 @@ fn build_registry(
                 };
                 registry.register(Arc::new(joycode))?;
             }
+            ProviderKind::Lingxi => {
+                // One deployment; the AI gateway host is CN-only.
+                if !crate::providers::lingxi::LingxiProvider::region_supported(provider.region) {
+                    return Err(GatewayError::config(
+                        "provider lingxi has only one deployment; use region = \"cn\"",
+                    ));
+                }
+                let client = provider_http_client();
+                let lingxi = match provider.base_url.as_deref() {
+                    Some(base) => crate::providers::lingxi::LingxiProvider::with_base(
+                        provider.provider_id(),
+                        provider.region,
+                        provider.verification(),
+                        client,
+                        base,
+                    ),
+                    None => crate::providers::lingxi::LingxiProvider::new(
+                        provider.provider_id(),
+                        provider.region,
+                        provider.verification(),
+                        client,
+                    ),
+                }
+                .with_credentials_store(Arc::new(AccountCredentialStore::new(
+                    accounts.credentials().clone(),
+                )));
+                registry.register(Arc::new(lingxi))?;
+            }
+            ProviderKind::Dumate => {
+                // One deployment; the cloud gateway host is CN-only.
+                if !crate::providers::dumate::DumateProvider::region_supported(provider.region) {
+                    return Err(GatewayError::config(
+                        "provider dumate has only one deployment; use region = \"cn\"",
+                    ));
+                }
+                let client = provider_http_client();
+                let dumate = match provider.base_url.as_deref() {
+                    Some(base) => crate::providers::dumate::DumateProvider::with_base(
+                        provider.provider_id(),
+                        provider.region,
+                        provider.verification(),
+                        client,
+                        base,
+                    ),
+                    None => crate::providers::dumate::DumateProvider::new(
+                        provider.provider_id(),
+                        provider.region,
+                        provider.verification(),
+                        client,
+                    ),
+                };
+                registry.register(Arc::new(dumate))?;
+            }
             ProviderKind::Workbuddy => {
                 let client = provider_http_client();
                 let workbuddy = match provider.base_url.as_deref() {
@@ -738,6 +804,49 @@ fn build_checkin_executor(config: &Config) -> Result<Arc<dyn CheckinExecutor>, G
                         )
                         .with_identity(identity(provider)?),
                     ),
+                );
+            }
+            ProviderKind::Loomy => {
+                // Loomy 2.0 has a real daily login bonus; the claim is a write,
+                // so it stays opt-in.
+                let claim_enabled = option(provider, "checkin.claim_enabled")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                routing = routing.with(
+                    ProviderKind::Loomy,
+                    provider.region,
+                    Arc::new(LoomyCheckinExecutor::new(
+                        provider.region,
+                        claim_enabled,
+                        provider_http_client(),
+                    )),
+                );
+            }
+            ProviderKind::Dumate => {
+                // DuMate's daily login bonus is a write, so it stays opt-in.
+                let claim_enabled = option(provider, "checkin.claim_enabled")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                routing = routing.with(
+                    ProviderKind::Dumate,
+                    provider.region,
+                    Arc::new(DumateCheckinExecutor::new(
+                        claim_enabled,
+                        provider_http_client(),
+                    )),
+                );
+            }
+            ProviderKind::Lingxi => {
+                // The daily campaign claim is a write, so it stays opt-in. The
+                // check-in engine refreshes the access chain just before the
+                // claim, so each account's rotation is persisted independently.
+                let claim_enabled = option(provider, "checkin.claim_enabled")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                routing = routing.with(
+                    ProviderKind::Lingxi,
+                    provider.region,
+                    Arc::new(LingxiCheckinExecutor::new(
+                        claim_enabled,
+                        provider_http_client(),
+                    )),
                 );
             }
             ProviderKind::Trae => {

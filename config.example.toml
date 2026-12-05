@@ -288,6 +288,59 @@ name = "Mock (development)"
 # 5 min, 1 h catch-up) and the background scheduler claims once a day. A
 # schedule the operator disables is never recreated.
 
+# [[providers]]
+# kind = "lingxi"
+# region = "cn"                       # the only deployment; "intl" is rejected
+# enabled = true
+#
+# 中国移动「灵犀AI助手」. The credential is the desktop client's SSO-login
+# access/refresh chain (`v2_agent_<uuid>` pair) — NOT an SMS-login seed, which
+# carries no model channel and answers `model_not_supported` to every chat.
+# Export the seed (`key=value` lines: account/access_token/access_expires_at/
+# refresh_token/refresh_expires_at) and import it with:
+#
+#   polygate import-lingxi --seed-file <path> [--name "<label>"]
+#
+# The chain is single-chain: each refresh rotates both tokens and invalidates
+# the old pair, so PolyGate persists rotations atomically under a cross-process
+# lease. The desktop client and the gateway can only hold the chain one at a
+# time — a desktop re-login supersedes the gateway's pair; re-import to recover.
+# Access TTL ~2 h, refresh TTL ~48 h. Inference is plain OpenAI chat completions
+# at https://ai.soho.komect.com/ai/llm/gw/v1; models are `ydy-*` names plus
+# `auto-cost`/`auto-balanced`/`auto-quality`. Quota is the shared compute-credit
+# (算力豆) balance from getTokenBalance.
+#
+# Daily bonus: the "AI每日畅想计划" campaign (campaign_id 8) grants 200
+# compute-credits once per phone per day. The claim is a write, so it stays
+# opt-in; each account is claimed independently (its own rotated chain):
+#
+#   [providers.options]
+#   "checkin.claim_enabled" = "true"
+
+# [[providers]]
+# kind = "dumate"
+# region = "cn"                       # the only deployment; "intl" is rejected
+# enabled = true
+#
+# 百度 DuMate (qianfan-desktop). Cloud-direct standard OpenAI gateway at
+# https://dumate-svc.baidu.com/gateway/apis/v1 — real tool_calls and streaming.
+# Auth is a `personal` gateway bearer minted from the console cookie session,
+# valid ~18 h; it does NOT auto-refresh here, so re-import after expiry. Import
+# the seed with:
+#
+#   polygate import-dumate --seed-file <path> [--name "<label>"]
+#
+# Seed keys: access_token (required), account_id (X-Dumate-Account-Id),
+# device_id (X-Dumate-Device-Id), console_cookie (full Cookie header with
+# bce-user-info; enables points + the daily bonus), expires_at (optional).
+# The inference host has no balance endpoint: points come from the Baidu
+# console with that cookie, otherwise quota stays unknown, never 0.
+#
+#   [providers.options]
+#   "checkin.claim_enabled" = "true"  # default false: status only. Claiming the
+#                                     # daily login bonus (+500 points) is a
+#                                     # write, so it stays opt-in.
+
 # ---------------------------------------------------------------------------
 # Client identity (`client.identity`) — Web UI, Qoder, TRAE, WorkBuddy
 # ---------------------------------------------------------------------------

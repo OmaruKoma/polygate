@@ -235,6 +235,104 @@
 - **状态**：`experimental` —— 授权探测、模型目录、两种方言的对话（流式/非流式）与工具调用
   均已用真实账号实测（2026-11-29）；额度与视觉未验证。
 
+## 6.8 Baidu DuMate（百度 DuMate / qianfan-desktop，CN）
+
+- **证据**：qianfan-desktop-app 1.0.100.585 逆向 + 云端真实 bearer 实测
+  2026-12-05。桌面端把模型请求转发到公有云，网关直接访问同一端点，不依赖
+  本机客户端。
+- **端点是标准 OpenAI 兼容**：`POST /gateway/apis/v1/chat/completions`、
+  `GET /gateway/apis/v1/models`（55 个模型），`https://dumate-svc.baidu.com`。
+- **鉴权**：`Authorization: Bearer <uuid>`（personal gateway bearer，约 18 h），
+  由控制台 Cookie 会话换取；可选头 `X-Dumate-Account-Id`、`X-Dumate-Device-Id`、
+  `X-Dumate-Prd-Source: personal`。网关不重铸 bearer：过期后返回
+  `AuthExpired`，需从桌面端进程内存重抓再导入（约一天一换）。
+- **工具与视觉**：`tool_calls` 是真实下发（与已移除的 Comate autowork
+  协议不同）；流式 SSE。视觉从目录 `modalities.input` 是否含 `image` 判定。
+- **额度**：推理域名没有余额接口，积分在百度控制台：
+  `GET https://console.bce.baidu.com/api/dumate/points/quota_overview`
+  （控制台 Cookie；`result.totalPoints` 是未过期发放总量、`usedPoints` 是
+  累计消耗），剩余 = `totalPoints - usedPoints`，单位 credits。没有
+  `console_cookie` 时 `quota` 返回 unknown（数值 `null`），不写 0。
+  `import-dumate` / 管理台导入会立即拉取一次并写入快照。
+- **每日签到（+500 分）**：
+  `GET /api/dumate/points/loginBonusInfo` 查询 `hasIssued`，
+  `POST /api/dumate/points/loginBonus`（body `{}`）领取。鉴权是控制台 Cookie，
+  要求含 `bce-user-info`；写请求的 `csrftoken` 头等于该 Cookie 的值（去引号，
+  自造 token 会被拒）。同日重复 POST 返回 `result:true` 但不重复发分。
+  该领取是写操作，默认关闭，需设 `checkin.claim_enabled = "true"`。
+  抽奖不做：`/draw` 与 `/task/complete` 依赖客户端风控令牌 `riskContext.jt`。
+- **限流是账号级风控**：短时间跨多个模型连发会触发
+  `user_rate_limit_exceeded`，响应头 `Guard-Retry-After-Ms` 给出冷却时长
+  （实测约 8–9 小时），与积分无关，换 bearer 不解除；只能等冷却或用另一个
+  账号。网关把它映射为 `RateLimited` 并按正常错误处理。
+- **状态**：`verified` —— 模型目录、流式/非流式对话、真实工具调用、积分额度
+  均已用真实 bearer/Cookie 端到端实测（2026-12-05）；签到沿用 2026-12-04 的
+  同一积分账接口实测记录，随后由 DuMate 凭据驱动（mock 端到端测试覆盖）。
+- **已移除 Comate（2026-12-05）**：Comate autowork 协议没有 `tools` 字段，
+  客户端声明的工具上游会忽略，只能答文本或 502；官方扩展源码
+  `extensions/baiducomate.comate/dist/comate-engine/server.js` 可证。
+  DuMate 共用同一本积分账且工具调用为真，故删除 Comate provider / 导入入口，
+  DuMate 接管积分、签到与模型路由。
+
+## 6.9 China Mobile Lingxi（中国移动灵犀AI助手，CN）
+
+- **证据**：协议面 2026-12-05 由桌面客户端 1.12.0 登录态实测整理（云端直连，
+  不依赖桌面进程运行，也不需要本地 18100 网关）；适配器已按此实现并通过
+  mock 端到端测试。
+- **端点**（同一主机 `https://ai.soho.komect.com`）：
+  - 推理 `POST /ai/llm/gw/v1/chat/completions`（OpenAI 兼容）；
+  - 目录 `POST /ai/llm/gw/v1/models/getAvailableModels`；
+  - 刷新 `POST /ai/llm/agent/user/agentRefreshToken`；
+  - 余额 `POST /ai/llm/agent/user/getTokenBalance`；
+  - 用户 `POST /ai/llm/agent/user/getUserInfo`。
+  请求头只需 `Authorization: Bearer <access>` 与 `Content-Type`；**不需要**
+  X-SOHO 签名、X-Client-Id、x-instance-uid（那组头只用于升级/终端检查）。
+- **凭据**：桌面 SSO 登录产出的 `v2_agent_<uuid>` access/refresh 对。
+  **单链**：每次刷新同时轮换 access 与 refresh，旧对立即作废。access TTL≈2 h，
+  refresh TTL≈48 h（epoch 秒）。短信登录（`agentSmsLogin`）产出的 token 没有
+  模型通道，对话一律 `model_not_supported`，不能当种子。
+- **刷新语义**：`POST agentRefreshToken {"refresh_token": …}` → 新的
+  `access_token`/`access_token_expires_at`/`refresh_token`/`refresh_token_expires_at`。
+  失败以 **HTTP 200 + body code** 返回：`1018`（refresh 过期）、`1014`
+  （短信码过期）视为整链死亡（`AuthExpired`）。适配器在过期前 600 s 刷新，
+  加进程内锁 + 跨进程 lease + revision CAS 原子持久化；拿到 lease 失败时轮询
+  其他进程写入的结果，绝不对同一 refresh token 二次刷新。桌面端与网关只能
+  一方持有链：桌面重新登录会顶掉网关的对，需重新导入。
+- **模型**：`ydy-glm-5.4/5.3/5.3-flash/5.2/5.1`、`ydy-deepseek-v4-pro`/
+  `ydy-deepseek-v4.1-flash`、`ydy-kimi-K3/k27-code/k2.6`、`ydy-minimax-m3/m2.5`、
+  `ydy-qwen3.7-max/3.7-plus/3.6-plus`、`auto-cost`/`auto-balanced`/`auto-quality`、
+  `ydy-hy3`。每个模型带 `compute_credit_ratio`、上下文窗口、`supports_images`
+  与 thinking 配置，从目录接口读取，不硬编码。`auto-balanced` 实测路由到
+  `deepseek-v4.1-flash-1017`。
+- **请求/响应**：OpenAI 兼容；`model` 用 `ydy-*` 原名。流式是标准 SSE
+  （`delta.reasoning_content` + `delta.content`，`data: [DONE]` 结束），响应带
+  `usage`（含 `reasoning_tokens`）。`max_tokens` 要给足——实测 128 会被推理
+  吃光导致 content 为空，2048 正常。错误：`401` → `AuthExpired`；
+  `400 model_not_supported` → `ModelUnavailable`（不判死账号）；`500`/
+  code `5006`/`5007` → `UpstreamServer`（瞬时）。
+- **额度**：`getTokenBalance` 的 `compute_credit`（算力豆）就是可消费余额
+  （与 Suanlidou 订单中心同一本账）；`token` 是记账计数，不映射。平台不报
+  购买总量，`total` 为 `None`，缺失时 remaining 保持 `unknown`（`null`）。
+  账单客户端名固定显示「灵犀AI助手」，服务端归属，请求字段改不了。
+- **quirk**：DeepSeek 偶发把 `<ds_safety>…</ds_safety>` 文本混进 content；
+  当前适配器原样透传，不做过滤。
+- **每日签到（算力豆）**：活动「AI每日畅想计划」（`campaign_id=8`，
+  2026-11-01 ~ 12-31）每手机号每日一次 +200 算力豆（约 200 万 token），31 天有效。
+  `POST /ai/llm/order-center/public/client/v1/marketing-campaigns/claim`
+  body `{"campaign_id":8}`，纯云端、Bearer、不需要客户端/18100。
+  `code:0` 且 `data.message` 含「领取成功」/带 `claim_no` → 本轮领取成功；
+  含「该手机号已领取」→ 当日已领（幂等）；`code:1011` → 参数错；
+  `3xxx` → token 类（按 AuthInvalid 处理）。**没有 per-user 状态接口**，
+  执行器 `check_status` 返回 `Unknown`，由 claim 自身的幂等响应结算。写操作，
+  默认关闭，需 `checkin.claim_enabled = "true"`。多账号天然支持：每个账号是一行
+  独立凭据、独立刷新链，签到引擎在一次 claim 前先经 `AuthRefreshHook` 刷新并
+  持久化该账号的链，再逐个 claim，互不影响。
+- **状态**：`experimental` —— 协议面来自真实登录态，适配器已实现刷新链、目录、
+  对话（流式/非流式）、工具调用帧、额度、错误分类与每日签到（mock 端到端 +
+  真实账号签到接口已人工实测）；尚未用真实链在网关内跑完整套网关侧端到端
+  （真实刷新轮换、工具、超长上下文、连续刷新 >48 h 的稳定性待实测）。
+  达到 §13.4 条件后才可升 `verified`。
+
 ## 7. 明确排除
 
 - **ZCode（Z.AI / BigModel）**：见 §6；不实现任何能力，不因 Coding2API 支持而重新加入。
@@ -272,6 +370,8 @@
 | Doubao CN | 已实现（补丁流解析；Live Verified 2026-11-13） | 已实现（Live Verified；**豆包工作 5 个第三方模型为实验性**） | Unsupported（无 tool surface） | Unsupported（无原生会话） | 已实现（订阅汇总；免费账号 unknown，不写 0） | Unsupported | experimental（Chat/三档/思维链/额度已用真实登录态实测；豆包工作模型为实验性，依赖账号菜单下发 key；图片与工具不支持；设备身份必须导入） |
 | TeleAgent CN | 已实现（真实上游 Live Verified 2026-11-19） | 已实现（Live Verified） | 已实现（OpenAI 透传；工具调用未实测） | Unsupported（无原生会话） | 已实现（credits；Live Verified，无总额字段） | 已实现（福利社每日签到；Live Verified） | experimental（令牌导入 + 两段 HMAC 签名；Chat/SSE/模型/额度/签到均已用真实账号实测；JWT 7 天需重导） |
 | QwenWork CN | 已实现（Anthropic + OpenAI 双方言；Live Verified 2026-11-29） | 已实现（Live Verified） | 已实现（两种方言均 Live Verified） | Unsupported（无原生会话） | 已实现（credits；Live Verified） | Unsupported（未实现签到） | experimental（OAuth 导入 + MaaS 换票；Chat/SSE/模型/工具/额度已用真实账号实测；refresh 约 25 天需重导） |
+| Lingxi CN | 已实现（access/refresh 单链 + 轮换 CAS + 跨进程 lease；MockVerified 2026-12-05） | 已实现（`ydy-*` + `auto-*`；MockVerified） | 已实现（OpenAI SSE；MockVerified；工具帧已实现未实测） | Unsupported（无原生会话） | 已实现（compute_credit；MockVerified） | 已实现（每日 campaign 8 领 200 算力豆；默认关闭，MockVerified + 真实接口人工实测） | experimental（云端直连，不依赖桌面进程；刷新链/对话/目录/额度/签到有 mock 端到端；真实链网关端到端待验；短信种子无模型通道） |
+| DuMate CN | 已实现（bearer 导入；MockVerified 2026-12-05） | 已实现（云端 `/gateway/apis/v1/models` 55 个；MockVerified + 真实云端实测） | 已实现（OpenAI SSE + 真 tool_calls；MockVerified + 真实云端实测） | Unsupported（无原生会话） | 已实现（Baidu points 账：`totalPoints-usedPoints`；需控制台 Cookie，否则 unknown） | 已实现（每日登录奖励 +500 分；默认关闭，MockVerified + 共用接口实测） | experimental（云端直连标准 OpenAI，工具为真；bearer 约 18h 需重导；真实云端对话/工具/流式/额度已实测；账号级风控限流会 429 数小时） |
 | CodeBuddy CN | 已移除 | 已移除 | 已移除 | 已移除 | 已移除 | 已移除 | excluded |
 | CodeBuddy Intl | 已移除 | 已移除 | 已移除 | 已移除 | 已移除 | 已移除 | excluded |
 
@@ -408,6 +508,7 @@ Coding2API 的适配行为：
 | 信号 | 语义 | 本项目映射 | 冷却/动作 |
 | --- | --- | --- | --- |
 | 402 / 14018 | 积分耗尽 | `QuotaExhausted` | 到下一刷新周期（Coding2API 用次日 04:00） |
+| 112 + `pricingUrl` | 账号积分/套餐不足（CN 实测 0 积分账号） | `QuotaExhausted` | 账号冷却、换号重试；不得归类为 `BadRequest` |
 | 1005 | 套餐/权益耗尽 | `ChannelRestricted` 或 `QuotaExhausted` | 长冷却，不换号绕过 |
 | 400/404 + 11102 | 该后端无此模型 | `ModelNotFound` | (账号, 模型) 负缓存 |
 | 11140 | 账号被风控限制 | `AccountDisabled` / `ChannelRestricted` | 账号级冷却；**当前请求不再换号** |

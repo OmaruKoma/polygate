@@ -79,6 +79,7 @@ async fn empty_database_migrates_and_creates_required_tables() {
         "admin_auth_flows",
         "admin_sessions",
         "admin_users",
+        "api_keys",
         "checkin_runs",
         "checkin_schedules",
         "credential_refresh_leases",
@@ -101,7 +102,7 @@ async fn empty_database_migrates_and_creates_required_tables() {
         .fetch_one(&store.pool)
         .await
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
 
     let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
         .fetch_one(&store.pool)
@@ -140,12 +141,12 @@ async fn migration_is_idempotent() {
         .fetch_one(&store.pool)
         .await
         .unwrap();
-    assert_eq!(schema_rows, 9);
+    assert_eq!(schema_rows, 10);
     let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
         .fetch_one(&store.pool)
         .await
         .unwrap();
-    assert_eq!(applied, 9);
+    assert_eq!(applied, 10);
 }
 
 #[tokio::test]
@@ -896,6 +897,7 @@ async fn request_log_summary_counts_failures_and_latency() {
             provider_kind: "mock".into(),
             region: Some("cn".into()),
             account_id: None,
+            api_key_id: None,
             model_alias: Some("alias".into()),
             upstream_model: Some("mock-chat".into()),
             api: "openai.chat".into(),
@@ -932,4 +934,81 @@ async fn empty_request_log_summary_reports_zero() {
     assert_eq!(summary.total, 0);
     assert_eq!(summary.failures, 0);
     assert_eq!(summary.avg_latency_ms, 0.0);
+}
+
+#[tokio::test]
+async fn api_keys_store_hashes_and_usage_is_attributed() {
+    let (_dir, store) = test_store().await;
+    let repo = store.api_keys();
+    let row = repo
+        .insert(
+            "cli",
+            &crate::security::hash_token("pgk-secret-value"),
+            "pgk-secre…alue",
+        )
+        .await
+        .unwrap();
+    assert!(!row.key_hash.is_empty());
+    assert_eq!(repo.list().await.unwrap().len(), 1);
+    assert_eq!(
+        repo.enabled_hashes().await.unwrap(),
+        vec![row.key_hash.clone()]
+    );
+
+    for (index, status) in [(1u16, 200u16), (2, 502)] {
+        store
+            .request_logs()
+            .record(&NewRequestLog {
+                request_id: format!("key-log-{index}"),
+                provider: Some("mock-cn".into()),
+                provider_kind: "mock".into(),
+                region: Some("cn".into()),
+                account_id: None,
+                api_key_id: Some(row.id.clone()),
+                model_alias: Some("alias".into()),
+                upstream_model: None,
+                api: "openai.chat".into(),
+                stream: false,
+                http_status: status,
+                error_category: None,
+                input_tokens: 10,
+                output_tokens: 4,
+                latency_ms: 5,
+            })
+            .await
+            .unwrap();
+    }
+    // A request that carries no managed key is reported separately.
+    store
+        .request_logs()
+        .record(&NewRequestLog {
+            request_id: "config-log".into(),
+            provider: None,
+            provider_kind: "unknown".into(),
+            region: None,
+            account_id: None,
+            api_key_id: None,
+            model_alias: None,
+            upstream_model: None,
+            api: "openai.chat".into(),
+            stream: false,
+            http_status: 400,
+            error_category: Some("request".into()),
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms: 1,
+        })
+        .await
+        .unwrap();
+
+    let stats = repo.stats().await.unwrap();
+    assert_eq!(stats.len(), 1);
+    assert_eq!((stats[0].requests, stats[0].failures), (2, 1));
+    assert_eq!((stats[0].input_tokens, stats[0].output_tokens), (20, 8));
+    assert!(stats[0].last_used_at.is_some());
+    let unattributed = repo.unattributed().await.unwrap();
+    assert_eq!((unattributed.requests, unattributed.failures), (1, 1));
+
+    assert!(repo.delete(&row.id).await.unwrap());
+    assert!(repo.list().await.unwrap().is_empty());
 }

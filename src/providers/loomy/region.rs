@@ -13,7 +13,14 @@ use crate::config::Region;
 pub const MODEL_BASE: &str = "https://loomyad.xunfei.cn/api/v1";
 pub const MODELS_PATH: &str = "/models";
 pub const CHAT_PATH: &str = "/chat/completions";
-pub const POINTS_PATH: &str = "/points/records";
+
+/// Workspace (business) host. Points and the daily bonus live here, not on the
+/// model gateway; 2.0 replaced `points/records` with `auth/points-summary`.
+pub const WORKSPACE_BASE: &str = "https://loomy.xunfei.cn";
+pub const POINTS_SUMMARY_PATH: &str = "/api/workspace/auth/points-summary";
+pub const DAILY_CHECK_IN_PATH: &str = "/api/workspace/points/daily-check-in";
+/// Desktop client identity header for workspace requests.
+pub const CLIENT_NAME: &str = "loomy-desktop/2.0.0";
 
 /// Presence-checked only by the model gateway.
 pub const LOOMY_VERSION: &str = "0.9.38";

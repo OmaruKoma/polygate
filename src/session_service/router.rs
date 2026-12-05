@@ -145,6 +145,29 @@ impl SessionRouter {
                 .map(|entry| entry.account_id.clone())
         };
 
+        // A pin must not outlive the account's ability to serve. Operators
+        // disable an exhausted account and credentials expire; without this
+        // check a stateless pin would keep sending the conversation to it for
+        // the whole TTL even though the scheduler would never select it.
+        // Scheduler health matters too: a cooling account or a known-exhausted
+        // quota is rejected by `select`, so the pin must be dropped as well.
+        let pinned = match pinned {
+            Some(account_id) => match self.accounts.get(&account_id).await? {
+                Some(account)
+                    if account.enabled
+                        && account.auth_status.is_dispatchable()
+                        && self.scheduler.accepts_pin(&account_id).await =>
+                {
+                    Some(account_id)
+                }
+                _ => {
+                    self.affinity.lock().expect("affinity map").remove(&map_key);
+                    None
+                }
+            },
+            None => None,
+        };
+
         let account_id = match pinned {
             Some(account_id) => account_id,
             None => {
@@ -325,9 +348,20 @@ impl SessionRouter {
         if let Ok(mut slot) = lease.failure.lock() {
             *slot = Some(error.kind);
         }
-        // A slow or unreachable upstream must not keep the whole conversation:
-        // drop the alias pin so the next turn can hash to a healthy target.
-        if matches!(error.kind, ErrorKind::Timeout | ErrorKind::Transport) {
+        // A slow, unreachable or no-longer-usable upstream must not keep the
+        // whole conversation: drop the alias pin so the next turn can hash to a
+        // healthy account. Quota and auth rejections are included because the
+        // scheduler will not select that account again.
+        if matches!(
+            error.kind,
+            ErrorKind::Timeout
+                | ErrorKind::Transport
+                | ErrorKind::QuotaExhausted
+                | ErrorKind::AccountDisabled
+                | ErrorKind::AuthInvalid
+                | ErrorKind::AuthExpired
+                | ErrorKind::ChannelRestricted
+        ) {
             let map_key = format!(
                 "{}:{}:{}",
                 lease.key.kind.as_str(),

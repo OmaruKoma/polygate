@@ -165,7 +165,7 @@ impl Provider for LoomyProvider {
         credential: &Credential,
     ) -> Result<QuotaSnapshot, GatewayError> {
         let credential = self.credential(credential)?;
-        let value = self.http.get_points(&credential, 1).await?;
+        let value = self.http.get_points(&credential).await?;
         let account_id = context.account_id.clone().unwrap_or_default();
         parse_points(&account_id, &value)
     }

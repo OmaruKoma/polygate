@@ -10,6 +10,7 @@
 
 mod accounts;
 mod admin;
+mod api_keys;
 mod checkin;
 mod credentials;
 mod logs;
@@ -38,9 +39,10 @@ use crate::security::SecretBox;
 
 pub use accounts::AccountRepo;
 pub use admin::{AdminRepo, AdminSessionRow, AdminUserRow, AuthFlowRow};
+pub use api_keys::{ApiKeyRepo, ApiKeyRow, ApiKeyStats, ApiKeyUnattributed};
 pub use checkin::{CheckinRepo, RunClaim};
 pub use credentials::{CredentialInfo, CredentialRepo};
-pub use logs::{LogSummary, NewRequestLog, RequestLog, RequestLogRepo};
+pub use logs::{LogSummary, NewRequestLog, ProviderLogStats, RequestLog, RequestLogRepo};
 pub use model_routes::{ModelRoutePatch, ModelRouteRepo, ModelRouteRow, NewModelRoute};
 pub use quota::QuotaRepo;
 pub use sessions::SessionRepo;
@@ -181,6 +183,10 @@ impl Storage {
 
     pub fn accounts(&self) -> AccountRepo {
         AccountRepo::new(self.pool.clone())
+    }
+
+    pub fn api_keys(&self) -> ApiKeyRepo {
+        ApiKeyRepo::new(self.pool.clone())
     }
 
     pub fn admin(&self) -> AdminRepo {

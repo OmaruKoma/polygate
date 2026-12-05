@@ -6359,3 +6359,662 @@ GET  /admin/api/accounts?kind=suanlidou&region=cn → 1 条，auth_status valid
 钱包合计 credits，实测 2551.4273，`freeze_credit` 0），`total` 保持 null、不估算；
 `capabilities.quota` 改为 true，`quota_with_context` 先续期再读。本地实例导入后
 `/admin/api/quotas/refresh` 返回 `known / credits / 2551.4273`，已实测通过。
+
+## §105 Qoder 112 计费拒绝与会话 pin 校验（2026-12-04）
+
+- **现象**：Qoder 桌面端（走 PolyGate 自定义模型）连续 `服务暂时出错 请稍后重试`；
+  日志为 `Qoder rejected the request: {"code":"112","message":"{\"pricingUrl\":…}"}`，
+  旧会话每轮 ~1.5 s 即被拒，新建会话与直连网关均正常。
+- **根因一（分类）**：Qoder CN 账号积分耗尽后上游用 `112 + pricingUrl` 拒付，
+  旧分类落进 400..500 兜底成了 `BadRequest`——既不冷却账号，也不触发票据化换号。
+- **根因二（亲和）**：`open_affine` 命中 pin 后直接复用账号，不校验 `enabled` /
+  `auth_status`；操作者禁用空积分账号后，内存 pin 仍把它钉满整个 TTL（默认 24 h）。
+- **修改**：`classify_status` 识别 `pricingUrl` → `QuotaExhausted`（可换号重试、账号冷却）；
+  `open_affine` 对 pin 账号做 dispatchable 校验，不合格即删 pin 并重新选择。
+  新增测试 `a_pricing_refusal_is_quota_not_a_bad_request`、
+  `a_pin_on_a_disabled_account_is_dropped`。
+- **验证**：`cargo test --lib` 932 全绿；`clippy --all-targets -D warnings`、`fmt --check` 干净。
+  实测网关（0.2.58）直连 `deepseek-v4.1.new-mix` / `glm5.3_mix` / `glm5.3_flash_mix` /
+  `kimik3.1pro-mix` 均 200（1.0–1.6 s）；带旧会话 `x-session-id` 与 18k token 上下文同样 200。
+- **剩余**：修复需重新构建部署到路由器；在线服务重启前，被 pin 的旧会话要么新开对话，
+  要么重启 polygate 清空内存亲和表。
+
+## §106 Comate（百度）公有云反代 Provider（2026-12-04）
+
+- **目标**：把 Comate 作为独立 Provider 接入 PolyGate，直接访问 `comate.baidu.com`，
+  不依赖本机客户端、不改设备指纹。
+- **证据与协议**：抓包 + 本地日志反向代理（`HTTP_HOST` 指向本地 8899 再转发上游）确认：
+  `v2/conversation` → `v2/task` → `v2/execute`（SSE）三步；鉴权是 license 头
+  `login-name` / `Uuap-login-name`；`ANSWER.delta/reasoningDelta`、`TOKEN_USAGE`、
+  `EXCEPTION` 三类帧；同一 `(conversationId, taskId)` 的多轮由服务端保存历史。
+  细节写入 `docs/PROVIDERS.md` §6.8。
+- **实现**：新增 `src/providers/comate/`（credential / region / http / convert / events /
+  models / provider / tests）；`ProviderKind::Comate`、runtime 注册、管理端
+  `POST /admin/api/auth/comate/session` 导入 license、Web UI“Comate”表单。
+  能力：authentication / model_discovery / chat / streaming；
+  额度、tools、视觉、原生会话、取消均不声明。
+- **模型**：`/api/v2/api/models/available` 实测 18 个，另加 `auto`；`modelKey`
+  接受 `modelType` 或完整 `modelId`，拒绝显示名与未知模型。
+- **验证**：`cargo test --lib` 955 全绿（新增 23）；`clippy --all-targets -D warnings`、
+  `fmt --check` 干净。真实 license 端到端：19 个模型、流式 `pong`、思维链增量、
+  token 用量、非流式 `ok`，均由 `ComateProvider` 代码路径直接实测（2026-12-04）。
+- **剩余**：额度上游返回 `data:null`，保持 unknown；工具调用与图片附件未实现；
+  每次请求新建会话（历史折叠进 query），原生会话延续未接入。
+
+## §107 会话亲和 pin 尊重调度健康与额度（0.2.60，2026-12-04）
+
+- **问题**：别名会话按 `(kind, region, client_session)` 把账号 pin 住 24h。旧逻辑只在
+  pin 账号被禁用/凭据失效时丢弃，不检查调度器的冷却状态与已知耗尽额度；
+  `open_affine` 直接跳过 `scheduler.select`，导致冷却中或额度为 0 的账号仍被整段会话反复命中。
+- **修改**：`Scheduler::accepts_pin` 复用 `in_cooldown` 与 `quota_exclusion`；
+  `open_affine` 丢弃不满足条件的 pin 并重新选择。`report_failure` 在
+  `QuotaExhausted / AccountDisabled / AuthInvalid / AuthExpired / ChannelRestricted`
+  时也立即删除 pin，不再只处理 Timeout/Transport。
+- **测试**：新增 `a_pin_on_a_cooling_account_is_dropped`、
+  `a_pin_on_an_exhausted_quota_is_dropped`；`cargo test --lib` 957 全绿，
+  clippy `-D warnings`、fmt 干净。
+- **部署**：0.2.60 已上路由器；重启后 pin 表为空，旧会话下一轮会按健康账号重新绑定。
+
+## §108 Comate 账号的 DuMate 每日签到（0.2.61，2026-12-04）
+
+- **背景**：Comate 与 DuMate 桌面端共用百度积分，但签到只存在于 DuMate。
+  Comate license 无法领取；签到鉴权是控制台 Cookie。
+- **协议（实测 `dumate 积分.trace`，qianfan-desktop-app 1.0.100）**：
+  `GET /api/dumate/points/loginBonusInfo` → `result.hasIssued/signInDays`；
+  `POST /api/dumate/points/loginBonus`（body `{}`）→ `result:true`，每天 +500 分。
+  写请求带 `csrftoken`，其值等于 Cookie 中 `bce-user-info`（去引号）；
+  实测自造 `<timestamp>|<hex>` 会被拒（"登录凭证已过期"），Cookie 值可用。
+  `X-Dumate-Device-Id` 对该接口非必需（无该头实测成功）。
+- **实现**：新增 `src/checkin/comate.rs`（`ComateCheckinExecutor`），
+  从账号凭据 `dumate_cookie` 读取 Cookie 并派生 CSRF；先查 `hasIssued`，
+  已领则 `AlreadyCheckedIn`，未领且 `checkin.claim_enabled=true` 才 POST。
+  领取幂等；Cookie 缺失 → `Unsupported`，缺 `bce-user-info` → `AuthInvalid`。
+- **导入**：`POST /admin/api/auth/comate/session` 增加可选 `cookie`；
+  license 校验仍只读，Cookie 经 `validate_cookie` 校验后与 license 一同存入
+  SecretBox。仅重导 license 时保留已存 Cookie。管理台 Comate 弹窗增加可选
+  Cookie 文本框，并启用签到页签。
+- **测试**：新增 6 个 mock 测试（领取、已领、关闭领取、过期、缺 CSRF、缺 Cookie）；
+  `cargo test --lib` 963 全绿。
+- **未实现**：抽奖不做——`/draw` 与 `/task/complete` 依赖 `riskContext.jt`
+  客户端风控令牌，服务端无法稳定生成。
+- **部署**：0.2.61 上路由器；provider options 加 `checkin.claim_enabled = "true"`，
+  账号导入时附 Cookie。
+
+## §109 DuMate 积分额度探测（0.2.62，2026-12-04）
+
+- **协议**：Comate 推理域名无余额接口；积分余额在 DuMate 控制台
+  `GET /api/dumate/points/quota_overview?timezone=Asia/Shanghai&clientType=desktop&ignoreLoginBonus=true`。
+  `result.totalPoints`（所有未过期发放总量）减 `result.usedPoints`（累计消耗）
+  为剩余，单位 credits。实测 2026-12-04：total 10410、used 253.98、剩余 10156.02。
+- **鉴权**：控制台 Cookie（`dumate_cookie`，含 `bce-user-info`），与签到共用；
+  无 Cookie 时 `quota` 返回 unknown（数值 null），不发请求、不写 0。
+- **实现**：`src/providers/comate/quota.rs` 解析账本；`ComateHttp::quota_overview`
+  读控制台；`ComateProvider::quota/quota_with_context` 返回 Credits 快照；
+  `capabilities().quota = true`。签到成功后的 `LiveQuotaRefresh` 也会写入该快照。
+- **CLI**：`import-comate` 导入后立即用刚写入的凭据做一次只读余额探测，
+  打印 `total/remaining`（不输出 Cookie/license）。
+- **验证**：`cargo test --lib` 968 全绿，clippy `-D warnings`、fmt 干净；
+  路由器上用真实账号执行 `import-comate`，返回
+  `quota: total=Some(10410.0) remaining=Some(10156.02)`。
+- **部署**：0.2.62 已上路由器。
+
+## §110 Comate Agent 模式工具调用（0.2.63，2026-12-04）
+
+- **协议**：`agentId=8`（Ask）只回文本；有调用方 tools 时切 `agentId=1` /
+  `agentName="Agent"`，SSE 下发 `FUNCTION_CALL_START`/`..._PARAMS_APPEND`/
+  `..._PARAMS_MERGE`/`..._END`，`detail.toolUse[]={id,name,input}`，参数按 key
+  增量拼接。上游自带的 Bash/搜索/文件工具调用无法由下游执行，适配器只暴露
+  调用方声明的工具名。
+- **实现**：`convert::tools_active/declared_tool_names/build_system_reminder/
+  ExecuteParams`；`http::create_conversation/create_task` 带 agent id/name；
+  `events::StreamTranslator::with_tools` 解析工具帧为
+  `ToolCallStart/ToolCallArgsDelta`，EOF 时 flush 未收尾参数，结束时
+  `FinishReason::ToolCalls`；`provider` 非流式聚合为 `ContentBlock::ToolCall`，
+  `capabilities().tools = true`。
+- **验证**：mock 测试 31 个（含 Agent 请求体、工具帧拼参、内置工具丢弃、
+  工具结果续跑）；`cargo test --lib` 971 全绿，clippy `-D warnings`、fmt 干净。
+  真实 license：`chat` 返回 `finish=ToolCalls` + `get_weather({"city":"北京"})`；
+  折叠工具结果后 `finish=Stop`，最终文本正确。
+- **限制**：无法保证模型只调用调用方工具；`tool_choice=none` 退回 Ask。
+- **部署**：0.2.63 上路由器。
+
+## §111 Comate 默认 Agent 模式（0.2.64，2026-12-04）
+
+- **变更**：`comate.agent_mode` 默认 `always` —— 所有请求走 `agentId=1` /
+  `Agent`；无调用方 tools 时附“无客户端工具、不要调内置工具”的
+  `systemReminder`。`comate.agent_mode = "tools"` 可退回旧行为（无 tools 用
+  Ask=8，仅声明 tools 时切 Agent）。
+- **实测影响**（同一账号、同一模型 auto）：
+  - 纯文本输入 token 从 Ask 的 ~52–54 升到 Agent 的 ~80–85（guard 提示）；
+    长上下文场景两者都 ~9500，差距可忽略。
+  - 回答风格更长、更结构化（TCP 解释 4106 字符 vs Ask 2648 字符）；
+    输出 token 增加，积分按 token 计费，成本略升。
+  - 延迟差异不稳定：TCP 场景 Agent 7.9s、Ask 17.6s；短文本两者 1–2s。
+  - Agent 仍可能选择内置工具（RealtimeSearch/Bash）。若整轮只有内置调用、
+    没有文本，适配器返回 `UpstreamServer` 错误并点名工具，不返回空成功。
+    “搜索/看目录”这类提示触发概率最高；加 guard 后多数会改为直接说明无法访问。
+- **验证**：`cargo test --lib` 972 全绿；路由器 0.2.64 实测纯文本 `finish=stop`
+  与 `comate-cn::auto` 的 `get_weather` 工具调用均正常。
+- **部署**：0.2.64 已上路由器。
+
+## §112 Comate 视觉输入（0.2.65，2026-12-04）
+
+- **协议**：`POST /api/aidevops/autocomate/rest/autowork/v1/file/upload`
+  body `{fileName,contentType,scene:"Composer",fileData:<base64>}` → `data.id`；
+  `execute.contexts=[{type:"IMAGE",imageIds:[id],images:[{id,name,url}]}]`。
+  `{type:"IMAGE",contents:[id]}` 会返回 `NEED_RETRY_EXCEPTION`。
+  实测 `deepseek-v4.1-flash`、`glm-5v-turbo`、`auto` 均正确读出图片中的「42」。
+- **实现**：`convert::collect_images/parse_image/split_data_url` 支持 OpenAI
+  `image_url`（data: 或 http(s)）、Anthropic `source.base64`；仅图片无文本时用
+  中性 query；`http::upload_image`；`provider::upload_images` 先上传再拼
+  `contexts`，HTTP(S) 图片由网关下载（10 MiB 上限）。
+- **模型目录**：`CATALOGUE` 改为 `(id, name, supportImage)`；静态目录与实时
+  `supportImage` 都写入 `UpstreamModel::supports_vision`，路由才会把视觉请求
+  派给 Comate。
+- **测试**：mock 测试 36 个（上传 + contexts 形状、目录 vision 标记、图片
+  收集/仅图片提示）；`cargo test --lib` 976 全绿，clippy/fmt 干净。
+- **部署**：0.2.65 上路由器。
+
+## §113 告警中心（0.2.66，2026-12-04）
+
+- **参考**：Coding2API `src/tasks/alerting.py`（`token_expiring` /
+  `error_rate` / `channel_dead`）与 `src/provider/token_expiry.py`
+  （显式 `expires_at` 缺失时回落 JWT `exp`）。PolyGate 不做后台任务与
+  webhook，直接从已有表按需计算，只读、无新增写路径。
+- **三类告警**：
+  1. `points_expiring`：额度快照 `raw` 中带绝对到期时间的未用积分，窗口 7 天。
+     支持 TRAE/WorkBuddy `packages[]`、OfficeAce `skus[].quotas[]` 与
+     `bonus_skus[]`、CodeArts `end_date`；没有到期元数据就不报，不编造日期。
+  2. `token_expiring`：凭据 `expires_at`/`expiresAt`/`expiration`（秒或毫秒）
+     或 access token 的 JWT `exp`，窗口 3 天；已过期标 critical。
+  3. `upstream_unstable`：`request_logs` 按 provider 聚合 24h，错误率 ≥50%
+     且样本 ≥10，或有流量但零成功；mock 渠道忽略。
+- **接口/UI**：`GET /admin/api/alerts` 返回 counts/alerts/明细三张表；管理台新增
+  「告警中心」页（级别、规则、说明、对象；积分/凭据两张明细表与上游稳定性表）。
+- **测试**：`src/admin/alerts.rs` 5 个单测（TRAE/OfficeAce 解析、凭据毫秒与
+  JWT、级别与文案、按 provider 聚合且忽略 mock）；`cargo test --lib`
+  981 全绿，clippy/fmt 干净。
+- **部署**：0.2.66 上路由器。
+
+## §114 Loomy 2.0 签到与额度（0.2.67，2026-12-04）
+
+- **背景**：本机客户端升级到 `Loomy 2.0.0`；旧协议（`points/records`、单一
+  `loomyad` 域名）已不适用。实测从 `~/.loomy/Cache/official-models/session.enc`
+  （OSCrypt v10，DPAPI + AES-GCM）取出当前 session 后验证。
+- **额度**：`GET https://loomy.xunfei.cn/api/workspace/auth/points-summary`，
+  鉴权仅 `token` 头 + `X-Loomy-Client: loomy-desktop/2.0.0`（Bearer 被忽略）。
+  `permanent + daily` 为可用余额；旧 `balance/dailyBalance` 形状保留为回落。
+  实测 `permanent 2287 + daily 4999 = 7286`。
+- **签到**：`POST /api/workspace/points/daily-check-in` body
+  `{"businessDate":"YYYY-MM-DD"}`，同日幂等；实测已签 `claimed/5000`。
+  新增 `LoomyCheckinExecutor`（默认关闭，`checkin.claim_enabled = "true"` 开启），
+  管理台 Loomy 页签已启用签到；免费积分领取若返回
+  `FREE_REWARD_VERIFICATION_REQUIRED` 则报失败并提示在客户端领一次，不重试。
+- **聊天未恢复**：`POST loomyad…/api/v1/chat/completions` 用登录 session 直连会
+  挂起后被重置；客户端实际先向 `auth/model-session` 换短期模型凭证，而该接口对
+  当前导入的 session 返回 401。需要客户端完成一次浏览器态登录后再取凭证，
+  本次未接入，`docs/LOOMY_MIGRATION.md` §3.1 已记录。
+- **测试**：`cargo test --lib` 990 全绿（新增 4 个 Loomy 签到单测 + 额度形状）；
+  clippy/fmt 干净。
+- **部署**：0.2.67 上路由器。
+
+## §115 Loomy 2.0 会话提取工具（2026-12-04）
+
+- 新增 `tools/loomy-extract.js` / `.cmd`：读取 `~/.loomy/Local State` 的
+  DPAPI 加密密钥，解密 `~/.loomy/Cache/official-models/session.enc`
+  （OSCrypt v10：AES-256-GCM），输出 `session` / `userid` / `expires_at`，
+  默认写 `tools/loomy-account.json`（已加入 `.gitignore`），`--print` 才打印
+  session。实测取出 userid 261030131133345791、expires_at 1797580560。
+
+## §116 PolyGate 登录签到 CLI（tools/polygate-checkin.cmd，2026-12-04）
+
+- **为什么不再直连 Loomy**：Loomy 每日签到属于免费积分领取，客户端调用带
+  `reward:true`；风险命中返回 `FREE_REWARD_VERIFICATION_REQUIRED` 并弹 GT4，
+  纯接口解不了。工具改为走 PolyGate 管理 API，签到结果、去重和额度刷新与面板一致。
+- **新增** `tools/polygate-checkin.js` / `.cmd`：
+  `--url`（默认 `http://127.0.0.1:8787`）、`--user`、`--password` /
+  `--password-file` / `POLYGATE_ADMIN_PASSWORD`、`--provider`、`--account`
+  （id 或名称）、`--list`、`--dry-run`。
+  登录 `POST /admin/api/login`（带 Origin，取 `csrf_token` 与 `polygate_admin`
+  cookie），再对每个账号 `POST /admin/api/accounts/{id}/checkin`
+  （带 `X-CSRF-Token`）。
+- **退出码**：0 全部成功/已签，1 有账号失败，2 配置或登录失败；Windows 上写
+  `process.exitCode` 而非 `process.exit`，避免 libuv 断言。
+- **验证**：本地起 0.2.67 实例（mock provider）实测登录、`--list`、
+  `--dry-run`、失败 `exit=1`、错误密码 `exit=2`、`--provider` 过滤；路由器
+  `http://10.0.0.1:8787` 上错误密码同样 `exit=2`（Origin 通过）。
+- **部署**：0.2.67（无需重新部署，工具在本地）。
+
+## §117 告警误报修正 + PolyGate 登录 CLI（0.2.68，2026-12-04）
+
+- **误报 1：`上游 unknown`**。路由器上 `request_logs.provider_kind="unknown"` 的 55 条
+  全是没路由成功的请求（坏模型名 404、请求体 400），不是上游渠道。稳定性告警现在
+  跳过 `unknown` 与空 provider。
+- **误报 2：可自动续期的临时凭证**。CodeArts STS（~2h/几分钟）、OfficeAce AK/SK
+  （~2h）、QwenWork/Trae/WorkBuddy OAuth access token 都带 `refresh_token`，本来就会
+  自动换新；之前把它们报成“需要重新导入”。现在凭据带 refresh 材料且
+  `auth_status` 仍可调度时不再告警；只有续期已经失败（不可调度）才报，并在文案里
+  区分“自动续期失败，需要重新登录”。Loomy / TeleAgent 无 refresh，仍照常提醒。
+- **工具**：新增 `tools/polygate-login.js` / `.cmd`，登录管理 API 并把
+  `polygate_admin` cookie + CSRF + 到期时间写入 `tools/polygate-session.json`
+  （已 gitignore，0600）；`polygate-checkin` 优先复用该会话，密码只需一次。
+- **测试**：新增 `refresh_material_is_detected`、`unknown_router_rows_are_not_an_upstream`；
+  `cargo test --lib` 992 全绿，clippy/fmt 干净。本地实例实测 `polygate-login`
+  `exit=0`、错密码 `exit=2`、会话复用后 `--list` 正常。
+- **部署**：0.2.68 上路由器。
+
+## §118 路由权重偏向 Comate/JoyCode/QwenWork/Loomy + Loomy 登录 CLI（2026-12-04）
+
+- **权重**：`model_routes.weight` 改为 comate=6、joycode=5、qwenwork=4、loomy=3，
+  其余目标保持 1；`deepseek-v4.1.new-mix` 的 loomy 从优先级 -1 的兜底层提升到 0，
+  与主层一起参与加权 rendezvous。四个目标在各自别名首层权重占比约 2/3。
+- **补路由**：`glm5.3_mix` 增加 `comate-cn → glm-5.3`，`glm5.3_flash_mix` 增加
+  `comate-cn → glm-5.3-flash`（原别名缺 Comate 目标）；`kimik3.1pro-mix` 已有
+  comate/joycode，QwenWork/Loomy 无对应模型，未添加。
+- **生效验证**：重启后用网关 key 请求 `/v1/models`，别名 targets 的 `priority` /
+  `weight` 与上述一致；`/health` 返回 ok（0.2.68）。
+- **工具**：新增 `tools/loomy-login.js` / `.cmd`：调用 `loomy-extract.js` 取本机
+  Loomy 2.0 会话，登录管理 API（复用 `polygate-session.json`，无会话时交互式输入
+  密码），`POST /admin/api/auth/loomy/session` 按 userid 轮换现有账号；`--dry-run`
+  只解密不联网。实测 dry-run 取到 userid 261030131133345791、expires_at 1797580560。
+- **剩余**：路由器上的 Loomy 账号仍是旧会话；双击 `loomy-login.cmd` 导入新会话并
+  按提示重启后，Loomy 聊天才恢复。
+
+## §119 网关多 Key 最小管理（0.2.69，2026-12-04）
+
+- **范围**：只做列表、创建、删除、按 Key 看调用次数与 Token 用量；不做每 Key
+  配额、限速、模型白名单或 RBAC。
+- **存储**：migration 0010 新增 `api_keys`（id/name/key_hash/prefix/enabled/
+  created_at/last_used_at）与 `request_logs.api_key_id`；明文只在创建响应中出现
+  一次，库里只有 SHA-256。
+- **鉴权**：`ApiKeyAuth` 改为“配置 Key + SQLite Key”两层；请求中间件把命中的
+  Key id 放进 request extension，日志写入 `api_key_id`。管理台增删后调用
+  `set_dynamic` 热更新，`/v1` 无需重启即可接受新 Key、拒绝已删除 Key。
+- **接口**：`GET/POST /admin/api/api-keys`、`DELETE /admin/api/api-keys/{id}`；
+  拒绝删除最后一个可用 Key。`GET` 同时返回配置文件/历史请求的汇总。
+- **UI**：系统设置新增“网关 API 密钥”卡片：名称、状态、调用次数、Tokens、
+  最近使用、创建时间；创建后一次性明文展示（可复制），删除前确认。
+- **测试**：新增 storage 的 hash/usage/删除测试、`ApiKeyAuth` 配置+托管 Key
+  测试、管理台创建/列表/删除集成测试；`cargo test --lib` 995 全绿，
+  clippy/fmt 干净。
+- **部署**：0.2.69 上路由器；启动时自动应用 0010。
+
+## §120 Comate 后台显示 Auto 的根因与修复（0.2.70，2026-12-04）
+
+- **现象**：网关调用 Comate 后，后台账单模型列显示 `Auto`；桌面端手动选
+  `Deepseek V4.1 Flash` 则显示 `Deepseek V4.1 Flash`。
+- **抓包证据**（Charles，Comate 3.12.0 / 插件 4.13.5）：桌面端 Agent 模式
+  `POST /autowork/v2/execute` 的 `agentId=1`、`thinkingEnabled=true`、
+  `effort="max"`，`modelKey=deepseek-v4.1-flash_4827e158760447029e6594bb2b1ab066`；
+  模型列表 `GET /api/v2/api/models/available` 的每一项同时有 `modelType`
+  （裸 id）与 `modelId`（租户后缀 id）。
+- **根因**：`modelKey` 同时决定模型与计费。网关只发裸 `modelType`，Comate
+  按 `Auto` 记账；桌面端发完整 `modelId`，所以显示具体模型。Agent/Ask
+  模式不是原因。
+- **修改**：`models::live_model_ids` 从列表响应提取
+  `modelType -> modelId`（校验 `_<hex>` 后缀）；`ComateProvider` 按
+  `license` 缓存该映射（模型发现时填充）；`execute` 前把裸路由 id 升级为
+  完整 `modelId`，缓存缺失或 `auto` 时保持原样。列表响应同时兼容桌面端的
+  `data: [...]` 与适配器的 `data.models: [...]` 两种形状。
+- **测试**：新增列表形状、映射提取、发现后 `exec.key` 升级 3 个测试；
+  `cargo test --lib` 998 全绿，clippy/fmt 干净。
+- **剩余**：映射来自模型发现所用的首个 Comate 账号；同租户多账号共享后缀，
+  不同租户的账号若未经发现会回退裸 id。部署后需重启一次触发发现。
+
+## §121 JoyCode 思考模式回放 reasoning_content（0.2.71，2026-12-04）
+
+- **现象**：Kimi K3.1 / DeepSeek 等 `*-agent` 模型在第二轮请求开始报
+  `The reasoning_content in the thinking mode must be passed back to the API.`
+  （`request_id` 由 JoyCode 上游返回）。
+- **根因**：JoyCode 的思考模式下，assistant 历史必须带回上一轮的
+  `reasoning_content`，否则上游拒绝整单。网关早在入站解析了客户端回放的
+  `reasoning_content`（`ContentBlock::Reasoning`），但 JoyCode 转换器明确把它
+  丢掉（旧注释：observed and never sent back as an input field）。
+- **修改**：`src/providers/joycode/convert.rs` 的 assistant 分支收集
+  `ContentBlock::Reasoning`，非空时写回上游 `reasoning_content`；带
+  `tool_calls` 的 assistant 轮同样保留。纯文本轮次不变。
+- **测试**：新增 `assistant_reasoning_is_replayed_in_thinking_mode`、
+  `a_tool_call_turn_keeps_its_reasoning`；`cargo test --lib` 1000 全绿，
+  clippy `-D warnings`、fmt 干净。
+- **其他错误对照**：Qoder `112 + pricingUrl` 是该账号对该模型的套餐/计费拒绝
+  （账号仍有 credits，属于模型权益），网关已归类 QuotaExhausted 并换号/换目标；
+  CodeArts `001001005` 是请求形状拒绝，最常见于内联图片数量超限，已按
+  target-level `Unsupported` 处理并允许故障转移。
+
+## §122 Comate 长回答被 30 秒总超时截断（0.2.72，2026-12-04）
+
+- **现象**：Qoder 使用 deepseek-v4.1.new-mix 时，对话回答到一半出现
+  `Chat Completions 正在处理 Comate request timed out`，客户端把这一轮标成
+  截断/自动中断；同一时段 Comate 请求的日志 latency 集中在 22–28 s。
+- **根因**：`ComateHttp::open_execute` 对 SSE 请求用了 reqwest 的
+  `.timeout(30 s)`。reqwest 的请求超时覆盖到响应体结束，不是只等响应头；
+  Comate agent 的回答经常超过 30 s，网关在 30 s 处主动断开 SSE。适配器自己
+  已有 180 s 的流空闲看门狗，30 s 总超时是多余且错误的约束。
+- **修改**：`src/providers/comate/http.rs` 的 `open_execute` 不再设置总超时；
+  改用 60 s `tokio::time::timeout` 只包住 `.send()`（等响应头/首帧），主体由
+  180 s idle 看门狗约束。普通 JSON 控制调用仍保留 30 s 超时。
+- **验证**：`cargo test --lib providers::comate` 39 全绿；全量测试 1000 全绿，
+  clippy/fmt 干净。部署后用一次超过 30 s 的 Comate 流式请求复测。
+- **对照**：JoyCode 的 reasoning_content 回放修复见 §121；Qoder 112 是模型权益
+  拒绝，CodeArts 001001005 是请求形状（多为图片数量）拒绝，均不是本轮超时。
+
+## §123 mix 别名在首个 SSE 帧报错时自动切换（0.2.73 → 0.2.74，2026-12-04）
+
+- **现象**：客户端选择 mix 别名（如 `deepseek-v4.1.new-mix`），没有写死任何
+  provider 前缀；Qoder 返回 `112 + pricingUrl`、CodeArts 返回 `001001005`、
+  JoyCode 返回 thinking 模式错误时，网关把该错误直接回给客户端，没有换到别名
+  里下一个健康目标。
+- **根因**：`dispatch` 的流式分支只要 `chat_stream_with_context` 返回 `Ok`，
+  就立即提交 200 + SSE 响应并用 `leased_stream` 包装。上述上游都是先接受
+  HTTP 请求、再在 SSE 第一帧里报请求级拒绝；此时响应头已经发给客户端，
+  `leased_stream` 只能把失败记给后续请求，无法重试当前这一单。
+- **修改**：`src/api/mod.rs` 新增 `prefetch_first_payload`：在提交响应前先做
+  2 s 首帧嗅探，读到第一个携带模型输出的事件（Text/Reasoning/Tool）即继续，
+  保留此前的 `Start`/`Usage` 前缀；若先读到 `StreamEvent::Error`、流错误或
+  空流，则按普通预流错误处理：`fail_route`、排除该账号、记录 `last_error`，
+  并按 `retry_same_target` 继续同目标或下一个目标。
+  2 s 到点仍无内容时**不报错、不换目标**，原样提交已读前缀和剩余流，
+  避免把思考较慢的模型误判为失败。成功时把前缀与剩余流重新拼接，再交给
+  `leased_stream` / `observing_stream`。
+- **语义边界**：只有“尚未向客户端写出任何内容”时才能透明切换；一旦第一个
+  内容帧已发出，后续中断仍只能向客户端报错。这避免了重复已展示的输出。
+- **测试**：新增 `an_error_in_the_first_sse_frame_falls_through_to_the_next_target`
+  （mock 先发 Start、再发错误，别名落到第二个目标并输出 `from-intl`）；另有
+  `first_frame` 单元测试覆盖内容就绪、静默超预算不报错、首帧错误、空流截断。
+  `cargo test --lib` 全绿，clippy `-D warnings`、fmt 干净。
+- **回归修正（0.2.74）**：0.2.73 的首帧预读最长等 90 s，跨境的 Comate 首个
+  内容帧经常在 20–60 s 之后，客户端在等响应头时就判定“连不起来”。改为 2 s
+  嗅探：到点即按原样提交流，不再把慢思考当成故障，也不再延迟响应头。
+  已部署 0.2.74，`/health` 返回 `{"status":"ok","version":"0.2.74"}`。
+
+## §124 空完成（HTTP 200 但零内容）触发目标切换（0.2.75，2026-12-04）
+
+- **现象**：Jess 反馈 Kimi “会中断，就不是报错”。客户端没有显示错误，只表现为
+  这一轮没有任何回答、直接结束。
+- **证据**：路由器请求日志在 22:42–22:43（UTC 14:42–14:43）出现连续 8 条
+  `joycode` 流式请求：HTTP 200、129–218 ms、输入/输出 token 都是 0。这不是
+  超时或 4xx，而是上游接受请求后返回了空完成。同一时段 TeleAgent/CodeArts 的
+  48-token 响应是正常工具调用，不是空流。
+- **根因**：原实现把 “HTTP 200 + `Finish`” 一律当作成功并转发；当上游在
+  请求级拒绝时用 200 + 终止帧 + 零内容回应，客户端收到的就是空回合，看起来
+  像“中断但没有报错”，别名也不会换目标。
+- **修改**：
+  - `src/api/mod.rs` 的 `prefetch_first_payload` 在首个内容事件之前先遇到
+    `Finish` 时，除 `content_filter` / `cancelled` 外一律视为空完成，按
+    target-level `UpstreamServer` 错误处理并切换下一个目标。
+  - 非流式路径新增 `is_empty_completion`，同样跳过“无文本、无推理、无工具
+    调用”的空响应；`content_filter` / `cancelled` 保留为真实结果。
+  - 单目标的空完成会得到明确的 502 错误，而不是一个静默的空回合。
+- **测试**：新增流式 `an_empty_completion_falls_through_to_the_next_target`、
+  非流式 `an_empty_non_streaming_completion_falls_through_to_the_next_target`，
+  以及 `a_finish_without_content_is_an_empty_completion`、
+  `a_content_filter_finish_is_a_real_outcome`。`cargo test --lib` 全绿，
+  clippy/fmt 干净。已部署 0.2.75。
+
+## §125 Qoder 112 实为客户端身份缺失（0.2.75 配置修正，2026-12-05）
+
+- **现象**：`qoder-cn::dfmodel` 等请求返回 `402 insufficient_quota`，正文是
+  `112 + pricingUrl`；但 `edufx`、Lily Grid 等账号在额度接口里仍有可用积分
+  （1049/1300、38/100、1300/1300），官方客户端的同一账号可以正常使用。
+- **根因**：Qoder 把默认 honest COSY 请求（只有签名四头）识别为非官方客户端，
+  在模型权益检查阶段返回 112，即使账号本身有积分。不是“套餐不含模型”，也不是
+  积分耗尽。旧的 §105/§123 结论只适用于真正 0 积分场景；带积分时必须先检查
+  `client.identity`。
+- **修改**：路由器 `/etc/polygate/config.toml` 给 qoder-cn 与 qoder-intl 都加上
+  `"client.identity" = "impersonate"`，使 COSY 请求带官方客户端的 `cosy-client*`
+  头族；重启后生效。备份：
+  `config.toml.bak-20261205-qoder-identity`（改前）、
+  `config.toml.bak-20261205-qoder-intl-identity`（仅 Intl 改后）。
+- **回归（2026-12-05）**：18 个 Qoder 目录 id × CN/Intl 共 36 次非流式请求：
+  28 个 200、0 个 402，8 个 404 是目录缺口（`qmodel`、`max-model`、
+  `chinesebestmodels` 两边都没有；`smodel`、`cmodel` 只在 Intl 有）。
+  两个 Intl 账号（Lily Grid、Nekz Eiro）和 CN 的 edufx 都实际出 200。
+- **流式回归**：CN/Intl 的 dfmodel、kmodel_latest、gmodel 共 6 次均 200；
+  `qoder-intl::kmodel_latest` 在 `max_tokens=64` 时被推理吃满显示
+  `finish=length`，提高到 512 后正常 `stop` 并返回 `ok`。
+- **慢模型**：CN `jmodel` 约 75 s（37k 推理字符）、`qfmodel` 约 74.5 s，
+  没有报错，属于模型自身长思考，不是网关超时。
+- **别名回归**：`deepseek-v4.1.new-mix`、`glm5.3_mix`、`glm5.3_flash_mix`、
+  `kimik3.1pro-mix`、`chinesebestmodels` 均 200。
+
+## §126 OpenAI 缓存字段兼容 + Kimi 别名路由清理（0.2.76，2026-12-05）
+
+- **现象**：客户端（pi）携带 `prompt_cache_key`、`prompt_cache_retention: "24h"`、
+  `store`、`metadata` 时，网关以 400 `unknown field` 拒绝请求；这不是上游问题。
+- **修改**：`src/api/openai.rs` 的 `ChatCompletionRequest`（仍保留
+  `deny_unknown_fields`）新增并忽略上述四个字段，不改变转发语义；补测试
+  `prompt_cache_and_store_fields_are_accepted_and_ignored`。`cargo test` 1010
+  通过，clippy `-D warnings`、fmt 干净。
+- **Kimi 别名根因**：`kimik3.1pro-mix` 的 8 个目标里，Comate 权重 6 但只能
+  输出文本形式的工具语法，网关无法执行，表现为 502/空完成；WorkBuddy 的
+  `kimi-k3.1-pro` 探测为 429（报告中的 404 可能是时段差异），别名缺少
+  Trae/QwenWork 这两个实测可用的目标。
+- **路由修改**（离线改 `/etc/polygate/polygate.db`，服务停止、WAL 一并备份）：
+  - 新增 `trae-cn` / `trae` / `kimi-k3.1-pro`、`qwenwork-cn` / `qwenwork` /
+    `kimi-k3.1-pro`，priority 0、weight 4、capabilities `{}`。
+  - Comate 的 4 个别名目标统一写入 `tools:false`（保留原 `vision:true`），
+    工具请求不再落到 Comate；纯文本请求仍可用。
+  - 禁用 WorkBuddy Kimi 目标 `230cccdc-e1f2-4996-a806-ce56f8df899e`（429）。
+  - 备份：`polygate.db.bak-20261205-kimi-routes`、
+    `polygate.db-wal.bak-20261205-kimi-routes`；二进制回滚副本
+    `/tmp/polygate.0.2.75`。
+- **部署与回归（2026-12-05 09:25 UTC+8）**：`polygate 0.2.76`，
+  `/health` → `{"status":"ok","version":"0.2.76"}`。
+  - `kimik3.1pro-mix` 带工具非流式 3 次：全部 200、`finish_reason=tool_calls`；
+    带工具流式 2 次：全部 200、8 个 tool_call 增量、以 `data: [DONE]` 结束。
+  - 带四个缓存字段的请求：200（字段被接受并忽略）。
+  - 无工具 3 次：全部 200。
+  - 原生复测：`trae-cn::kimi-k3.1-pro` 200 工具调用、
+    `qwenwork-cn::kimi-k3.1-pro` 200 工具调用、`qoder-cn::dfmodel` 200、
+    `qoder-intl::dfmodel` 200。
+- **未处理**：CodeArts 的 `kimi-k3.1-pro` 仍是 priority -1 的第一梯队，报告中的
+  间歇 400 `TM.00001050` 未单独复现；失败时由后续梯队接管。TeleAgent 目标保留
+  但账号 restricted，JoyCode 保留但配额为 0，调度器会跳过。
+
+## §127 Lingxi（中国移动灵犀）Provider（0.2.77，2026-12-05）
+
+- **目标**：把「灵犀AI助手」云端 AI 网关接成 PolyGate 的新 Provider，独立于桌面
+  进程运行（不经过本机 18100 本地网关）。
+- **协议面**（2026-12-05 真实登录态整理）：同一主机 `ai.soho.komect.com`，
+  推理 `POST /ai/llm/gw/v1/chat/completions`（OpenAI 兼容），目录
+  `POST .../gw/v1/models/getAvailableModels`，刷新
+  `POST /ai/llm/agent/user/agentRefreshToken`，余额 `.../getTokenBalance`，
+  用户 `.../getUserInfo`。只需 `Bearer` + `Content-Type`，不需要 X-SOHO 签名。
+- **凭据**：桌面 SSO 登录的 `v2_agent_` access/refresh 单链；access TTL≈2 h、
+  refresh TTL≈48 h。每次刷新同时轮换两枚、旧对立即作废；短信登录种子无模型
+  通道，不能导入。桌面重登会顶掉网关的对，需重新导入。
+- **新增代码**（`src/providers/lingxi/`）：
+  - `credential.rs`：解析/校验、过期与 `can_refresh`、`to_json` CAS 回写、
+    `from_seed`（`key=value` 种子，拒绝非官方 `gw_base`）。
+  - `error.rs`：200+body code（1018/1014/3004→AuthExpired，5006/5007→
+    UpstreamServer，400 model_not_supported→ModelUnavailable，401→AuthExpired）。
+  - `models.rs`：目录 `data[]` → `UpstreamModel`（context/max_output/vision；
+    三个 `auto-*` 共 id 86 仍各算一个模型）。
+  - `convert.rs` / `events.rs`：标准 OpenAI 请求体、非流式解析、SSE 增量
+    （reasoning/content/tool_calls/usage）。
+  - `quota.rs`：`compute_credit` → credits，无总额，缺失保持 unknown。
+  - `http.rs`：Bearer 客户端；账号族 200+code 也按错误处理；刷新返回轮换对。
+  - `provider.rs`：推理 + 目录 + 额度 + 刷新链（进程锁 + 跨进程 lease +
+    revision CAS + 等他人刷新的轮询；一次强制刷新重试）。
+- **接线**：`ProviderKind::Lingxi`、`providers::lingxi`、runtime 构造分支、
+  `polygate import-lingxi --seed-file <path> [--name]`（读文件，token 不进进程
+  列表）、admin `upsert_lingxi_credential`（按指纹幂等 upsert）。
+- **验证**：`cargo build`、`cargo test` 1045 通过（新增 35：credential 8、
+  error 6、models 3、quota 3、convert 3、events 3、provider 集成 9），clippy
+  `-D warnings`、fmt 干净。全部走本地 mock server，无真实上游。
+- **状态**：`experimental`。协议与刷新链已实现，但**尚未用真实链在网关内跑完
+  端到端**（真实刷新轮换、工具、超长上下文、连续刷新 >48 h 稳定性待实测）；
+  达到 §13.4 条件后方可升 `verified`。
+- **已知 quirk**：DeepSeek 偶发把 `<ds_safety>…</ds_safety>` 文本混进 content，
+  当前原样透传；`max_tokens` 给太小（如 128）会被推理吃光导致空 content。
+- **版本**：0.2.76 → 0.2.77；`config.example.toml` 增加 `lingxi` 示例，
+  `docs/PROVIDERS.md` 增加 §6.9 与能力矩阵一行。
+
+### §127 部署与实链验证（2026-12-05 12:33）
+
+- **部署**：`polygate 0.2.77` 已到路由器；`/health` → `{"status":"ok","version":"0.2.77"}`。
+  配置新增 `[[providers]] kind="lingxi" region="cn"`（备份 `config.toml.bak-20261205-lingxi`）；
+  DB 备份 `polygate.db.bak-20261205-lingxi`；旧二进制 `/tmp/polygate.0.2.76`。
+- **导入**：`polygate import-lingxi --seed-file` →
+  `Lingxi 移动云电脑 (lingxi:cn:c219cbc268ce956b)`。种子文件（含明文 token）导入后
+  立即从路由器 `/tmp` 删除。导入不触发刷新，未轮换桌面链。
+- **实链结果（经网关，真实账号）**：
+  - 目录：18 个模型全部发现（`ydy-*` + `auto-cost/balanced/quality`）。
+  - 非流式 `ydy-glm-5.3-flash` → 200，`content=ok`，含 `reasoning_content`。
+  - 流式 `ydy-glm-5.4` → 200，40 KB SSE、`[DONE]` 收尾，reasoning 增量正常。
+  - `auto-balanced` → 200，路由到 `deepseek-v4.1-flash` 风格响应。
+  - 工具调用 `ydy-glm-5.4` + `get_weather` → 200，`finish=tool_calls`，
+    `get_weather({"city":"Hangzhou"})`。
+  - 额度 `getTokenBalance` → `compute_credit=878.53`（真实余额）。
+- **升级前修正**：种子 `gw_base` 带 `/ai/llm/gw/v1` 路径，`from_seed` 原只接受裸主机
+  被拒；改为同时接受官方裸主机与官方推理前缀（仍拒绝非官方主机），补测试。
+- **仍未验证**：真实 refresh 轮换（避免顶掉桌面链，未触发）、真实 401/过期错误路径、
+  取消、超长上下文、连续刷新 >48h。故状态维持 `experimental`。
+- **测试**：`cargo test` 1048 通过（新增 38），clippy `-D warnings`、fmt 干净；
+  musl 交叉编译成功。
+
+### §127 管理台补齐 Lingxi 导入入口（0.2.78，2026-12-05）
+
+- **问题**：导入后管理台侧栏没有 Lingxi，账号看不到。根因是 Web UI 的 Provider
+  导航与导入表单在 `web/app.js`/`web/index.html` 硬编码，`PROVIDERS` 表缺 lingxi；
+  后端 `list_accounts` 本就通过 `ProviderKind::from_db_str("lingxi")` 支持筛选。
+- **后端**：新增 `POST /admin/api/auth/lingxi/session`
+  （`api::import_lingxi_session`）：解析种子 → 只读 `list_models` 探活（不刷新、
+  不轮换桌面链）→ `upsert_lingxi_credential` 幂等落库；provider 未启用时提示加
+  `[[providers]] kind="lingxi"`。
+- **前端**：`PROVIDERS.lingxi`（`seedImport`）、侧栏 `data-provider="lingxi"`、
+  种子文本域 + `importLingxiSeed()` 提交、`startAuthFlow` 分发分支。
+- **验证（0.2.78 部署后）**：`/health` 0.2.78；`POST /admin/api/auth/lingxi/session`
+  返回 401（路由存在、需登录，非 404）；`/admin/static/app.js` 含 7 处 Lingxi
+  导入代码；首页含 `data-provider="lingxi"`。`cargo test` 1048、clippy/fmt 干净。
+- **备份**：旧二进制 `/tmp/polygate.0.2.77`。
+
+### §127 Lingxi 每日签到（多账号）（0.2.79，2026-12-05）
+
+- **接口（真实人工实测）**：`POST /ai/llm/order-center/public/client/v1/marketing-campaigns/claim`
+  body `{"campaign_id":8}`，Bearer access，纯云端、不需要客户端/18100。
+  活动「AI每日畅想计划」2026-11-01~12-31，每手机号每自然日 +200 算力豆，31 天有效。
+  `code:0` + `data.message` 含「领取成功」/带 `claim_no` → 成功；含「该手机号已领取」
+  → 当日已领（幂等）；`code:1011` → 参数错；`3xxx` → token 类（AuthInvalid）。
+  **无 per-user 状态接口**，`check_status` 返回 `Unknown`，由 claim 自身幂等响应结算。
+- **新增**：`src/checkin/lingxi.rs`（`LingxiCheckinExecutor`），runtime 注册，
+  受 `checkin.claim_enabled` 控制（写操作，默认关闭）。
+- **多账号**：每个账号是一行独立凭据、独立单链；签到引擎在每次 claim 前先经
+  `AuthRefreshHook` → `auth_status_with_context` 刷新并持久化**该账号**的链（进程
+  锁 + 跨进程 lease + CAS），再逐个 claim，账号之间互不影响。因此 PolyGate 可同时
+  持有/签到多个灵犀号；要在管理台导入第二个号，用「Lingxi → 导入种子」粘贴该号的
+  access/refresh 对即可（指纹不同 → 新账号行）。
+- **验证**：`cargo test` 1053 通过（新增 5：领取成功含 campaign 8、已领取、token
+  失效、禁用不写、无状态接口 Unknown），clippy/fmt、`node --check` 干净。
+  路由器部署 0.2.79，config 加 `checkin.claim_enabled=true`（备份
+  `config.toml.bak-20261205-lingxi-checkin`），`/health` 0.2.79，旧二进制
+  `/tmp/polygate.0.2.78`。
+- **现状说明**：路由器库里唯一的灵犀账号是 136 的旧种子链，access 与 refresh 均已
+  失效（refresh 探测返回 1018），因此启动时模型发现报 AuthExpired、聊天 404。
+  需要你在客户端重新登录一次该号取新种子再导入；导入第二个号同理。代码侧多号
+  支持与签到逻辑已就绪，等功能上补入有效种子即可实跑。
+
+### §127 Lingxi 种子提取工具 + 多号流程（tools/lingxi-extract，2026-12-05）
+
+- **为什么从内存取**：灵犀桌面端的链只在进程内存；磁盘
+  `~/.lingxi/accounts/*/account.db` 是 SQLCipher 加密，密钥不落盘（worker 经
+  stdin 收）。`~/.lingxi` 与 Temp 全量 grep 无明文 `v2_agent_`。唯一本地来源是
+  `lingxi-agent-access.exe` 进程内存。
+- **新增 `tools/lingxi-extract.py` + `.cmd`**：Frida attach 同用户进程（无需管理员），
+  扫 `v2_agent_` 候选 → `getUserInfo` 只读判定 access → 默认 `--rotate` 用 refresh
+  换一对新的（拿到真实 expiries），写 `tools/lingxi-seed.txt`（0600）。`--no-rotate`
+  只读配对（expiries 记 unknown）；`--pid` 指定进程；`--print` 才回显 token。
+  死链/缺 frida/无进程均给明确提示退出，不伪造。
+- **实测（2026-12-05）**：access 进程内存扫到 2 个候选；当前这条链 getUserInfo
+  与 agentRefreshToken 均返回 3004/1018（客户端登录态已过期），工具按预期报
+  “no live access token / none refresh successfully”，未产出种子。
+- **多号流程**（客户端一次只登一个号）：登 A → 跑工具 → `polygate import-lingxi
+  --seed-file seedA --name A`；登 B → 跑工具 → 导入 B。PolyGate 每号一行、独立
+  链、独立刷新与签到，之后不依赖客户端在线。
+- **安全**：`tools/lingxi-seed*.txt` 已加入 `.gitignore`（明文 token 不入库）；
+  提取后应立即导入并从本机删除种子文件。
+
+### §128 DuMate（百度）云端直连 Provider（0.2.81，2026-12-05）
+
+- **背景**：Comate 的 autowork 协议不接受 OpenAI tools（客户端工具进不去，退化成
+  文本/502）。DuMate（qianfan-desktop 1.0.100）用 opencode 引擎，走**标准 OpenAI
+  chat/completions**，工具是真 `tool_calls`，可替代 Comate。
+- **云端上游**（逆向 + 实测直连，无需本地进程/inappkey）：
+  `POST https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions` 与
+  `GET .../models`；`Authorization: Bearer <uuid>`（personal gateway token），
+  另带 `X-Dumate-Account-Id` / `X-Dumate-Device-Id` / `X-Dumate-Prd-Source: personal`。
+  只带 Bearer 也能 200。模型 55 个，目录字段 `modalities.input` 判视觉、
+  `limit` 给上下文/输出。
+- **凭据**：bearer 由控制台 cookie 会话换取，**约 18 小时有效**（日志
+  `Gateway new token ... expiredAt=` 实测 14:14 签发→次日 08:14 过期），跨重启复用。
+  本适配器**不自动续期**（续期需 console cookie 刷新链，另行评估）；过期报
+  `AuthExpired`，运维用 `import-dumate` 重导。
+- **新增代码**（`src/providers/dumate/`）：credential（bearer/account_id/device_id/
+  expires_at + `from_seed`）、error（OpenAI 错误：429 user_rate_limit→RateLimited，
+  400 invalid_request→BadRequest，502 upstream_error→UpstreamServer，401→AuthExpired）、
+  models（`/models` → UpstreamModel）、convert/events（标准 OpenAI + 真 tool_calls +
+  SSE）、http（Bearer + X-Dumate 头）、provider（chat/stream/目录/auth 探活；
+  quota 无独立余额接口→Unsupported，保持 unknown）。
+- **接线**：`ProviderKind::Dumate`、runtime 分支、`polygate import-dumate --seed-file`、
+  admin `import_dumate_session`（`POST /admin/api/auth/dumate/session`，读目录探活后落库）、
+  Web UI 侧栏「DuMate」+ 种子导入表单。
+- **验证**（0.2.81 部署后，真实 bearer 经网关）：`/health` 0.2.81；
+  `dumate-cn::glm-5` 非流式 200 `ok`；带 `get_weather` 工具 → 200
+  `finish=tool_calls` 真 `tool_calls`；流式 200、`[DONE]` 收尾。
+  `cargo test` 1080 通过（新增 26），clippy/fmt、`node --check` 干净。
+- **已知限制**：bearer ~18h 需重抓重导（Frida 从桌面进程内存取）；gpt-6 系列账号
+  到不了上游（502，内网 `tp.sdns.baidu.com`）；部分 deepseek/glm-53-flash/kimi-k3
+  受账号级限流（429，约 10h 窗口）。状态 `experimental`。
+- **备份**：`config.toml.bak-20261205-dumate`、旧二进制 `/tmp/polygate.0.2.80`。
+
+### §128 DuMate 积分复用 Comate 账本（0.2.82，2026-12-05）
+
+- **事实**：DuMate 与 Comate 共用同一本百度 points 账，
+  `GET https://console.bce.baidu.com/api/dumate/points/quota_overview`
+  （console cookie 鉴权，非推理网关）。剩余 = totalPoints - usedPoints。
+- **实现**：DuMate credential 新增可选 `console_cookie`（种子键
+  `console_cookie`/`dumate_cookie`/`cookie`）；`DumateHttp::quota_overview`
+  复用同一 console 端点；`DumateProvider::quota_with_context` 直接复用
+  `comate::quota::parse_snapshot`（同一账本解析）。无 cookie 时 quota 保持
+  `unknown`（不写 0）。能力声明 `quota: true`。
+- **实测（真实 cookie）**：`quota_overview` → 200，total 14400 / used 11390
+  （剩余 3010）。`import-dumate` 种子带 `console_cookie` 已重新导入路由器账号
+  `dumate:cn:94e2888425cf4a3a9a4185a2aad5116a`。
+- **验证**：`cargo test` 1081 通过（新增 DuMate 积分 2 项），clippy/fmt 干净；
+  0.2.82 部署，`/health` 0.2.82。旧的 quota 快照是导入前无 cookie 探测的
+  `error`，需在管理台点「刷新额度」才会刷新成 Known（quota 刷新只经 admin 按钮
+  或签到钩子触发，无定时器；admin 密码不在 env，无法代点）。
+- **换号**：换号后需在新登录态下 Frida 重新抓 bearer（+ 可选 console cookie），
+  用 import-dumate 重导；account_id 变则新增账号行，不变则更新该行。
+
+### §129 DuMate 签到接手 Comate + 移除 Comate Provider（0.2.83，2026-12-05）
+
+- **签到迁移**：`src/checkin/comate.rs` → `src/checkin/dumate.rs`，执行器改为
+  `DumateCheckinExecutor`，`supports()` 只认 `ProviderKind::Dumate`；Cookie 读取走
+  DuMate 凭据的 `console_cookie`（不再依赖 license），CSRF 仍取 `bce-user-info`。
+  runtime 注册 `ProviderKind::Dumate` 执行器，admin `checkins` 白名单、Web UI
+  `supportsCheckin` 同步为 true。`checkin.claim_enabled = "true"` 后调度器为每个
+  DuMate 账号自动建每日计划（Asia/Shanghai 00:05 起）。
+- **移除 Comate**：删除 `src/providers/comate/`、`ProviderKind::Comate`（含
+  as_str/from_db_str/display_name）、runtime 推理分支、`import-comate`
+  CLI/管理台导入与路由、Web 侧栏与 license 表单、README/PROVIDERS 中 Comate 条目。
+  DuMate 复用原积分解析（`src/providers/dumate/quota.rs`，从 comate/quota.rs 迁入）。
+  原因不变：autowork 协议无 `tools` 字段，客户端工具被上游忽略；DuMate 工具为真且
+  共用同一本点账。
+- **导入即出积分**：`import-dumate`（CLI）与管理台 `POST /admin/api/auth/dumate/session`
+  在落库后立即拉一次 `quota_overview` 并写快照；无 Cookie 时保持 unknown。
+- **验证**：`cargo test` 1045 通过，clippy/fmt 干净；0.2.83 交叉编译并部署路由器。
+  config.toml 删除 comate 块、DuMate 块加 `checkin.claim_enabled = "true"`；离线 DB
+  清理：删 2 个 Comate 账号及其 credentials/quota/checkin/usage 级联行、4 条
+  comate-cn 别名目标（5 个别名均仍有剩余目标）。启动后 `/v1/models` 249 条、
+  无 comate 条目；日志 15:34:21 为两个 DuMate 账号建立每日签到计划。
+- **真实签到探测**：EduFx 控制台
+  `GET /api/dumate/points/loginBonusInfo` → 200 `hasIssued:true`、
+  `signInDays` 含 2026-12-03/04/05（totalTimes 3、1500 分），今日已领；
+  执行器将报 `AlreadyCheckedIn`，未重复写。积分余额 3008.98（total 14400 /
+  used 11391.02），快照 Known。
+- **限流现状**：EduFx 因当日下午短时间跨模型连发触发账号级风控，
+  `Guard-Retry-After-Ms≈31.4M`（约 8.7 h，至 ~23:5x），推理 429；与积分/签到无关，
+  冷却后可恢复。旧号 llilybug 的 DuMate 行保持 `enabled=0`。
+- **备份**：路由器 `config.toml.bak-20261205-remove-comate`、
+  `polygate.db.bak-20261205-remove-comate`、旧二进制 `/tmp/polygate.0.2.82`（如存在）。

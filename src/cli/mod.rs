@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use tracing::info;
 
+use crate::account_service::AccountService;
 use crate::config::Config;
 use crate::error::GatewayError;
 use crate::runtime::Gateway;
@@ -48,6 +49,29 @@ pub enum Command {
     Doctor,
     /// Print a complete example configuration.
     ConfigExample,
+    /// Import a Lingxi instance chain (access/refresh pair + expiries) without
+    /// the admin panel. The seed is read from a file so tokens never appear in
+    /// the process list. The seed must come from a desktop-client SSO login
+    /// that carries the model channel; a SMS-login seed has no model channel.
+    ImportLingxi {
+        /// File containing the Lingxi seed (`key=value` lines).
+        #[arg(long, value_name = "PATH")]
+        seed_file: PathBuf,
+        /// Account name shown in the admin panel.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Import a DuMate gateway bearer (`key=value` seed) without the admin
+    /// panel. The token is read from a file so it never appears in the process
+    /// list. The bearer is valid ~18 h; re-import after it expires.
+    ImportDumate {
+        /// File containing the DuMate seed (`access_token=` / `account_id=` …).
+        #[arg(long, value_name = "PATH")]
+        seed_file: PathBuf,
+        /// Account name shown in the admin panel.
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 /// Parse arguments and run. Returns the process exit code.
@@ -87,6 +111,84 @@ pub async fn execute(cli: Cli) -> Result<(), GatewayError> {
             } else {
                 Err(GatewayError::config("doctor reported failing checks"))
             }
+        }
+        Command::ImportLingxi { seed_file, name } => {
+            let config = Config::load(cli.config.as_deref(), cli.data_dir)?;
+            init_logging(&config.logging.level);
+            config.prepare_dirs()?;
+            let seed = std::fs::read_to_string(&seed_file).map_err(|_| {
+                GatewayError::config(format!(
+                    "cannot read the Lingxi seed file at {}",
+                    seed_file.display()
+                ))
+            })?;
+            let credential = crate::providers::lingxi::LingxiCredential::from_seed(&seed)?;
+            let secret_box = std::sync::Arc::new(SecretBox::from_env_or_file(&config.data_dir)?);
+            let storage = std::sync::Arc::new(
+                Storage::open_url(&config.database.url, config.database.max_connections).await?,
+            );
+            let accounts = AccountService::new((*storage).clone(), secret_box);
+            let (account, quota) =
+                crate::admin::upsert_lingxi_credential(&accounts, &credential, name.as_deref())
+                    .await?;
+            println!(
+                "imported {} ({}) quota: {}",
+                account.name,
+                account.external_id.as_deref().unwrap_or("-"),
+                quota
+            );
+            Ok(())
+        }
+        Command::ImportDumate { seed_file, name } => {
+            let config = Config::load(cli.config.as_deref(), cli.data_dir)?;
+            init_logging(&config.logging.level);
+            config.prepare_dirs()?;
+            let seed = std::fs::read_to_string(&seed_file).map_err(|_| {
+                GatewayError::config(format!(
+                    "cannot read the DuMate seed file at {}",
+                    seed_file.display()
+                ))
+            })?;
+            let credential = crate::providers::dumate::DumateCredential::from_seed(&seed)?;
+            let secret_box = std::sync::Arc::new(SecretBox::from_env_or_file(&config.data_dir)?);
+            let storage = std::sync::Arc::new(
+                Storage::open_url(&config.database.url, config.database.max_connections).await?,
+            );
+            let accounts = AccountService::new((*storage).clone(), secret_box);
+            let account =
+                crate::admin::upsert_dumate_credential(&accounts, &credential, name.as_deref())
+                    .await?;
+            // DuMate shares the Baidu points ledger; the console cookie is the
+            // only balance source, and nothing else refreshes it automatically.
+            let quota = match accounts.credentials().load(&account.id).await {
+                Ok(Some(stored)) if !credential.console_cookie.is_empty() => {
+                    let provider = crate::providers::dumate::DumateProvider::new(
+                        "dumate-cn",
+                        crate::config::Region::Cn,
+                        crate::config::Verification::Verified,
+                        reqwest::Client::new(),
+                    );
+                    match crate::providers::Provider::quota(&provider, &stored).await {
+                        Ok(mut snapshot) => {
+                            snapshot.account_id = account.id.clone();
+                            storage.quota().save(&snapshot).await?;
+                            format!(
+                                "total={:?} remaining={:?} (saved)",
+                                snapshot.total, snapshot.remaining
+                            )
+                        }
+                        Err(error) => format!("probe failed: {}", error.message),
+                    }
+                }
+                _ => "not probed (no console cookie)".to_string(),
+            };
+            println!(
+                "imported {} ({}) quota: {} note: bearer valid ~18h, re-import after expiry",
+                account.name,
+                account.external_id.as_deref().unwrap_or("-"),
+                quota
+            );
+            Ok(())
         }
         Command::Serve => {
             let config = Config::load(cli.config.as_deref(), cli.data_dir)?;

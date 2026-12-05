@@ -1378,3 +1378,128 @@ async fn an_affine_open_keeps_the_same_account_and_invents_no_upstream_id() {
         .expect("other task");
     router.finish(other).await;
 }
+
+#[tokio::test]
+async fn a_pin_on_a_disabled_account_is_dropped() {
+    let fixture = Fixture::memory().await;
+    fixture
+        .account_in(ProviderKind::Qoder, Region::Cn, "alpha")
+        .await;
+    fixture
+        .account_in(ProviderKind::Qoder, Region::Cn, "beta")
+        .await;
+    let router = scheduled_router(&fixture, round_robin());
+
+    let first = router
+        .open_affine(affine_key("disabled-pin"), &[])
+        .await
+        .expect("first open");
+    let owner = first.account_id().to_string();
+    router.finish(first).await;
+
+    assert!(fixture
+        .accounts
+        .set_enabled(&owner, false)
+        .await
+        .expect("disable the pinned account"));
+
+    // Disabling an exhausted account must release the pin, otherwise the
+    // conversation stays on an account the scheduler would never pick.
+    let next = router
+        .open_affine(affine_key("disabled-pin"), &[])
+        .await
+        .expect("open after disable");
+    let replacement = next.account_id().to_string();
+    assert_ne!(replacement, owner);
+    router.finish(next).await;
+
+    // The replacement is now the pin.
+    let repeat = router
+        .open_affine(affine_key("disabled-pin"), &[])
+        .await
+        .expect("repeat open");
+    assert_eq!(repeat.account_id(), replacement);
+    router.finish(repeat).await;
+}
+
+#[tokio::test]
+async fn a_pin_on_a_cooling_account_is_dropped() {
+    let fixture = Fixture::memory().await;
+    fixture
+        .account_in(ProviderKind::Qoder, Region::Cn, "alpha")
+        .await;
+    fixture
+        .account_in(ProviderKind::Qoder, Region::Cn, "beta")
+        .await;
+    let router = scheduled_router(
+        &fixture,
+        SchedulerConfig {
+            strategy: SchedulerStrategy::RoundRobin,
+            failure_threshold: 1,
+            cooldown_base_secs: 600,
+            cooldown_max_secs: 600,
+            ..SchedulerConfig::default()
+        },
+    );
+
+    let first = router
+        .open_affine(affine_key("cooling-pin"), &[])
+        .await
+        .expect("first open");
+    let owner = first.account_id().to_string();
+    let error = GatewayError::new(ErrorKind::UpstreamServer, "upstream failed");
+    router.report_failure(&first, &error).await;
+    router.finish(first).await;
+
+    // The scheduler now refuses this account; the pin must not bypass it.
+    let next = router
+        .open_affine(affine_key("cooling-pin"), &[])
+        .await
+        .expect("open after cooldown");
+    assert_ne!(next.account_id(), owner);
+    router.finish(next).await;
+}
+
+#[tokio::test]
+async fn a_pin_on_an_exhausted_quota_is_dropped() {
+    let fixture = Fixture::memory().await;
+    fixture
+        .account_in(ProviderKind::Qoder, Region::Cn, "alpha")
+        .await;
+    fixture
+        .account_in(ProviderKind::Qoder, Region::Cn, "beta")
+        .await;
+    let router = scheduled_router(&fixture, round_robin());
+
+    let first = router
+        .open_affine(affine_key("quota-pin"), &[])
+        .await
+        .expect("first open");
+    let owner = first.account_id().to_string();
+    router.finish(first).await;
+
+    fixture
+        .storage
+        .quota()
+        .save(&QuotaSnapshot {
+            account_id: owner.clone(),
+            group_id: None,
+            model: None,
+            unit: QuotaUnit::Credits,
+            total: Some(100.0),
+            remaining: Some(0.0),
+            status: QuotaStatus::Known,
+            error: None,
+            refreshed_at: Utc::now(),
+            raw: None,
+        })
+        .await
+        .expect("save quota");
+
+    let next = router
+        .open_affine(affine_key("quota-pin"), &[])
+        .await
+        .expect("open after exhaustion");
+    assert_ne!(next.account_id(), owner);
+    router.finish(next).await;
+}

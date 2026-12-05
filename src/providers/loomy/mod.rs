@@ -19,6 +19,8 @@ mod events;
 mod http;
 mod models;
 mod quota;
+
+pub use quota::{daily_check_in, DailyCheckIn};
 pub mod region;
 
 pub mod provider;

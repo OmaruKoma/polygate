@@ -94,7 +94,7 @@ enabled = true
         Arc::new(MockCheckinExecutor::new()),
         Arc::new(MockQuotaRefreshHook::new()),
     );
-    let state = AdminState::new(
+    let mut state = AdminState::new(
         &config,
         8787,
         storage.clone(),
@@ -104,6 +104,8 @@ enabled = true
         checkin,
         Arc::clone(&secret_box),
     );
+    state.key_auth =
+        Arc::new(crate::api::ApiKeyAuth::new(vec![KEY.to_string()]).expect("admin harness key"));
     Harness {
         _dir: dir,
         app: router(state.clone()),
@@ -2358,4 +2360,138 @@ async fn trae_callback_from_another_login_keeps_the_flow_pending() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn alerts_endpoint_reports_expiring_and_unstable() {
+    let upstream = sts_server().await;
+    let harness = harness(&upstream.base_url, 600).await;
+    let (session, _recovery) = setup(&harness.app).await;
+
+    // A quota snapshot with a package inside the 7-day window.
+    let account = harness
+        .state
+        .accounts
+        .create(crate::account_service::CreateAccount::new(
+            crate::config::ProviderKind::Mock,
+            crate::config::Region::Cn,
+            "alert-account",
+            Some(json!({"token": "x"})),
+        ))
+        .await
+        .expect("account");
+    let due = chrono::Utc::now() + chrono::Duration::days(2);
+    harness
+        .storage
+        .quota()
+        .save(&crate::quota::QuotaSnapshot {
+            account_id: account.id.clone(),
+            group_id: None,
+            model: None,
+            unit: crate::quota::QuotaUnit::Credits,
+            total: Some(100.0),
+            remaining: Some(60.0),
+            status: crate::quota::QuotaStatus::Known,
+            error: None,
+            refreshed_at: chrono::Utc::now(),
+            raw: Some(json!({"packages": [{
+                "name": "starter",
+                "remaining": 60.0,
+                "expires_at": due.timestamp(),
+            }]})),
+        })
+        .await
+        .expect("snapshot");
+    // Traffic where every request failed: an unstable channel.
+    for index in 0..3 {
+        harness
+            .storage
+            .request_logs()
+            .record(&crate::storage::NewRequestLog {
+                request_id: format!("alert-{index}"),
+                provider: Some("trae-cn".into()),
+                provider_kind: "trae".into(),
+                region: Some("cn".into()),
+                account_id: None,
+                api_key_id: None,
+                model_alias: None,
+                upstream_model: None,
+                api: "openai".into(),
+                stream: false,
+                http_status: 502,
+                error_category: Some("upstream".into()),
+                input_tokens: 1,
+                output_tokens: 1,
+                latency_ms: 100,
+            })
+            .await
+            .expect("log");
+    }
+
+    let (status, body) = authed(
+        &harness.app,
+        &session,
+        Method::GET,
+        "/admin/api/alerts",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let counts = &body["counts"];
+    assert_eq!(counts["points_expiring"], 1, "{counts}");
+    assert_eq!(counts["upstream_unstable"], 1, "{counts}");
+    let alerts = body["alerts"].as_array().expect("alerts");
+    assert!(alerts
+        .iter()
+        .any(|alert| alert["rule"] == "points_expiring" && alert["severity"] == "critical"));
+    assert!(alerts
+        .iter()
+        .any(|alert| alert["rule"] == "upstream_unstable" && alert["severity"] == "critical"));
+}
+
+#[tokio::test]
+async fn api_keys_can_be_created_listed_and_deleted() {
+    let upstream = sts_server().await;
+    let harness = harness(&upstream.base_url, 600).await;
+    let (session, _) = setup(&harness.app).await;
+
+    let (status, body) = authed(
+        &harness.app,
+        &session,
+        Method::POST,
+        "/admin/api/api-keys",
+        Some(json!({"name": "cli"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let plaintext = body["key"].as_str().expect("plaintext key").to_string();
+    let id = body["item"]["id"].as_str().expect("key id").to_string();
+    assert!(plaintext.starts_with("pgk-"));
+    // The shared auth handle accepts it immediately, without a restart.
+    assert_eq!(
+        harness
+            .state
+            .key_auth
+            .identify(&plaintext)
+            .and_then(|identity| identity.api_key_id),
+        Some(id.clone())
+    );
+
+    let (status, body) = authed_get(&harness.app, &session, "/admin/api/api-keys").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["name"], "cli");
+    assert_eq!(items[0]["requests"], 0);
+
+    let (status, body) = authed(
+        &harness.app,
+        &session,
+        Method::DELETE,
+        &format!("/admin/api/api-keys/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(harness.state.key_auth.identify(&plaintext).is_none());
 }

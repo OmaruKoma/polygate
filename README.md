@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/rust-1.85%2B-000?logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/version-0.2.42-5bc4b5" alt="Version">
   <img src="https://img.shields.io/badge/tests-924%20passing-59bd91" alt="Tests">
-  <img src="https://img.shields.io/badge/providers-10-5bc4b5" alt="Providers">
+  <img src="https://img.shields.io/badge/providers-11-5bc4b5" alt="Providers">
 </p>
 
 <p align="center">
@@ -90,7 +90,7 @@ SQLite 持久化、账号调度、模型别名、请求日志与签到管理。�
 
 **运维**
 
-- Web 管理台：授权、账号、额度、签到、模型/别名、用量、请求日志、Provider 状态
+- Web 管理台：授权、账号、额度、签到、告警中心、模型/别名、用量、请求日志、Provider 状态
 - 请求日志只记元数据（Provider、账号内部 ID、模型、状态、延迟、token 数），不存内容
 - SQLite 迁移内嵌于二进制，启动自动执行；systemd 加固单元、Dockerfile、OpenWrt procd 脚本
 - 深色控制台（细边框、小圆角、青绿强调），跟随系统深浅色，移动端可用
@@ -111,18 +111,19 @@ SQLite 持久化、账号调度、模型别名、请求日志与签到管理。�
 | TeleAgent（中国电信星辰） | CN | 导入桌面端令牌（tenant:JWT）+ 设备标识 | **LiveVerified** |
 | QwenWork（千问办公） | CN | 导入桌面端 OAuth 对（access + refresh） | **LiveVerified** |
 | JoyCode（京东科技） | CN | 导入桌面端 pt_key（`~/.joycode/auth.json`） | **LiveVerified** |
-| TRAE（字节） | CN | 登录态 | MockVerified（无真实账号） |
+| DuMate（百度） | CN | 导入 personal gateway bearer（约 18 小时）+ 可选控制台 Cookie | **LiveVerified** |
+| TRAE（字节） | CN | 导入客户端登录态（refresh JWT，14 天） | **LiveVerified** |
 | Mock | — | 无 | 仅测试与本地演示 |
 
-在软路由上的实际部署里，除 TRAE 外的每个 Provider 都有真实账号完成授权：
+在软路由上的实际部署里，每个 Provider 都有真实账号完成授权：
 
 | 已用真实账号确认的项 | Provider |
 | --- | --- |
-| 授权 | CodeArts CN/Intl、Qoder CN/Intl、WorkBuddy CN/Intl、Loomy、OfficeAce、Doubao、TeleAgent、QwenWork、JoyCode |
-| 模型目录 | CodeArts CN（10）/Intl（2）、Qoder CN/Intl（11/15）、WorkBuddy CN/Intl（15/23）、Loomy（10）、OfficeAce（24）、Doubao（3 档对话 + 5 个工作模型，工作模型实验性）、TeleAgent（3）、QwenWork（14）、JoyCode（5） |
-| 对话（网关日志 200） | CodeArts CN、WorkBuddy CN（含 SSE）、Loomy、Doubao CN、TeleAgent CN（含 SSE）、QwenWork CN（两种方言，含 SSE 与工具调用）、JoyCode CN（含 SSE、工具调用与视觉） |
-| 额度 | CodeArts CN、Qoder CN、Loomy、OfficeAce、Doubao CN（免费账号为 unknown，不写 0）、TeleAgent CN、QwenWork CN（credits，无总额字段）、JoyCode CN（套餐积分 remaining/total） |
-| 签到（每日自动 + 管理台手动） | CodeArts CN、Qoder CN/Intl（+100 credits）、WorkBuddy CN（+100 credits）、TeleAgent CN（每日 100 积分） |
+| 授权 | CodeArts CN/Intl、Qoder CN/Intl、WorkBuddy CN/Intl、Loomy、OfficeAce、Doubao、TeleAgent、QwenWork、JoyCode、TRAE、DuMate |
+| 模型目录 | CodeArts CN（10）/Intl（2）、Qoder CN/Intl（11/15）、WorkBuddy CN/Intl（15/23）、Loomy（10）、OfficeAce（24）、Doubao（3 档对话 + 5 个工作模型，工作模型实验性）、TeleAgent（3）、QwenWork（14）、JoyCode（5）、TRAE（35）、DuMate（55） |
+| 对话（网关日志 200） | CodeArts CN、WorkBuddy CN（含 SSE）、Loomy、Doubao CN、TeleAgent CN（含 SSE）、QwenWork CN（两种方言，含 SSE 与工具调用）、JoyCode CN（含 SSE、工具调用与视觉）、TRAE CN（含 SSE 与视觉）、DuMate CN（含 SSE、真实工具调用与视觉） |
+| 额度 | CodeArts CN、Qoder CN、Loomy、OfficeAce、Doubao CN（免费账号为 unknown，不写 0）、TeleAgent CN、QwenWork CN（credits，无总额字段）、JoyCode CN（套餐积分 remaining/total）、DuMate CN（Baidu points，需导入控制台 Cookie；无 Cookie 为 unknown） |
+| 签到（每日自动 + 管理台手动） | CodeArts CN、Qoder CN/Intl（+100 credits）、WorkBuddy CN（+100 credits）、TeleAgent CN（每日 100 积分）、TRAE CN（每日签到）、DuMate CN（每日 +500 积分，需导入控制台 Cookie） |
 
 签到默认不执行：provider 选项 `checkin.claim_enabled = "true"` 是显式授权，开启后网关为这些
 Provider 的每个账号建立每日计划（Asia/Shanghai 00:05 起、每个账号每天最多 5 分钟抖动、1 小时补跑），
@@ -143,7 +144,9 @@ CodeArts Intl 只暴露 `GLM-5.1`、`GLM-5.2` 两个模型（CN 同账号有 10 
 | CompatibilityGap | 上游接口存在但行为不兼容，已在文档中记录 |
 
 > **MockVerified ≠ LiveVerified**。逐项能力与未验证项见 [`PROGRESS.md`](PROGRESS.md)：
-> TRAE 没有真实账号；Intl 的额度、部分签到与工具调用仍可能返回 unknown/Unsupported。
+> TRAE Intl 的额度、部分签到与工具调用仍可能返回 unknown/Unsupported；DuMate 的额度与签到需要导入控制台 Cookie，否则显示 unknown。
+>
+> Comate provider 已于 2026-12-05 移除（autowork 协议没有 tools 字段，客户端工具会被上游忽略），由 DuMate 取代。
 >
 > 明确不支持，也不会加入：CodeBuddy、ZCode、OpenCode Zen。
 
@@ -218,6 +221,11 @@ wire_api = "chat"
 
 **Cursor / Cline / Continue**：OpenAI 兼容模式，Base URL 填 `http://127.0.0.1:8787/v1`，
 API Key 填 `POLYGATE_API_KEY`，模型名填别名或 `provider::model`。
+
+管理台「系统设置 → 网关 API 密钥」可以给不同客户端单独发 Key、看调用次数与
+Token 用量、随时删除；明文只在创建时显示一次。这里管理的 Key 存在 SQLite（只存
+SHA-256），增删即时生效，不需要重启。配置文件/环境变量里的 Key 作为 bootstrap
+兜底，不在页面里删除。
 
 模型名可以是别名（可挂多个上游目标），也可以是 `provider::model` 形式的原生模型；
 同名模型来自多个 Provider 时必须用后一种写法。
@@ -388,6 +396,14 @@ verification = "verified"          # 控制台徽标：verified / experimental /
 
 - **模型目录在启动时发现**：新增账号或 Provider 后需要重启网关，`/v1/models` 才会出现新模型。
   管理台会提示 `restart_required`。
+- **Loomy 2.0**：签到属于免费积分领取，上游风险命中会要求 GT4 人机验证，只能在
+  Loomy 窗口里人工完成；`tools/polygate-checkin.cmd` 遇到该响应会打印原因并停止。
+  模型对话在 2.0 上暂不可用：客户端先用 `auth/model-session` 换取短期凭证，而该接口
+  对导入的会话返回 401，需客户端完成一次网页登录后另取凭证（见
+  `docs/LOOMY_MIGRATION.md` §3.1）。
+- **命令行签到**：`tools/polygate-checkin.cmd` 登录管理 API 后逐个账号签到
+  （`--list` 只看状态、`--dry-run` 不写、`--provider` / `--account` 过滤）。
+  密码用 `POLYGATE_ADMIN_PASSWORD` 或 `--password-file`，不要放在命令行里。
 - **会话亲和**：同一个任务（会话）在别名上只认一个 Provider + 一个账号，TTL 默认 24 h。
   会话 id 依次取自 `X-Session-Id` / `X-Polygate-Session-Id` / OpenAI `user` /
   Anthropic `metadata.user_id`，都没有时用**第一条 user 消息的哈希**——**不含模型名**，
@@ -411,7 +427,7 @@ verification = "verified"          # 控制台徽标：verified / experimental /
   15 个未声明模型（Qoder / WorkBuddy / OfficeAce），共 23 个模型已用 64×64 纯色 PNG 实测；
   其余模型带图仍返回 400。`GET /v1/models` 的 `polygate.capabilities.vision` 是权威列表。
 - **签到需要显式开启**：`checkin.claim_enabled` 默认关闭；是否允许自动化由操作者对该上游负责。
-- **TRAE 尚无真实账号**：协议、刷新、额度与签到只经过 Mock 验证，状态保持 MockVerified。
+- **DuMate 额度显示 unknown**：账号没有控制台 Cookie 或 Cookie 已失效；网关只读百度 points 账，不猜测数值。
 - **Intl 的部分能力受上游影响**：CodeArts Intl 的签到会被上游额度策略拒绝，Qoder Intl 的额度
   可能仍是 `unknown`，WorkBuddy Intl 的签到为 `Unsupported`。
 - **Qoder Intl 签到需要原生设备身份**：上游只向携带 Qoder 客户端设备身份的请求下发每日

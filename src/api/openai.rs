@@ -51,6 +51,17 @@ pub struct ChatCompletionRequest {
     pub top_p: Option<f64>,
     #[serde(default)]
     pub stop: Option<Stop>,
+    /// Client-side prompt-cache hints. The gateway has no cross-request cache,
+    /// but pi and other OpenAI-compatible clients send these fields; accept and
+    /// ignore them instead of failing the whole turn with 400.
+    #[serde(default)]
+    pub prompt_cache_key: Option<String>,
+    #[serde(default)]
+    pub prompt_cache_retention: Option<Value>,
+    #[serde(default)]
+    pub store: Option<bool>,
+    #[serde(default)]
+    pub metadata: Option<Value>,
     #[serde(default)]
     pub tools: Option<Vec<WireTool>>,
     #[serde(default)]
@@ -731,6 +742,23 @@ mod tests {
             block,
             ContentBlock::Unsupported { media_type, .. } if media_type == "image_url"
         )));
+    }
+
+    #[test]
+    fn prompt_cache_and_store_fields_are_accepted_and_ignored() {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "prompt_cache_key": "session-1",
+            "prompt_cache_retention": "24h",
+            "store": false,
+            "metadata": {"client": "pi"}
+        }))
+        .expect("OpenAI-compatible cache hints must not be rejected");
+        let chat = request
+            .to_chat_request("upstream", "req".into())
+            .expect("convert");
+        assert_eq!(chat.messages.len(), 1);
     }
 
     #[test]

@@ -17,7 +17,10 @@
 
 mod auth;
 mod codearts;
+mod dumate;
 mod executor;
+mod lingxi;
+mod loomy;
 mod model;
 mod officeace;
 mod qoder;
@@ -33,9 +36,12 @@ mod tests;
 
 pub use auth::{AuthRefreshHook, AuthRefreshRequest, MockAuthRefreshHook, NoopAuthRefresh};
 pub use codearts::CodeArtsCheckinExecutor;
+pub use dumate::DumateCheckinExecutor;
 pub use executor::{
     CheckinExecutor, CheckinProbe, MockCheckinExecutor, MockCheckinStep, RoutingCheckinExecutor,
 };
+pub use lingxi::LingxiCheckinExecutor;
+pub use loomy::LoomyCheckinExecutor;
 pub use model::{
     business_date_at, classify_error, default_timezone, due_business_date, jitter_offset,
     local_occurrence, parse_local_time, parse_timezone, probe_failure_category,

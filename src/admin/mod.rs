@@ -10,8 +10,11 @@
 //! * static assets are embedded in the binary (no Node.js at runtime).
 
 mod account;
+mod alerts;
 mod api;
 mod auth;
+
+pub use account::{upsert_dumate_credential, upsert_lingxi_credential};
 
 #[cfg(test)]
 mod tests;
@@ -151,6 +154,8 @@ pub struct AdminState {
     /// In-process scheduler health; the runtime replaces this with its shared
     /// instance so the dashboard reflects real rotation state.
     pub scheduler: Arc<crate::scheduler::Scheduler>,
+    /// Shared with `/v1`; CRUD reloads the accepted key set without a restart.
+    pub key_auth: Arc<crate::api::ApiKeyAuth>,
 }
 
 /// Serializes upstream polling per flow. Device-token polling is read-only, but
@@ -272,6 +277,7 @@ impl AdminState {
             limiter,
             joycode_login_state,
             scheduler: Arc::new(crate::scheduler::Scheduler::default()),
+            key_auth: Arc::new(crate::api::ApiKeyAuth::default()),
         }
     }
 }
@@ -288,6 +294,7 @@ pub fn router(state: AdminState) -> Router {
         .route("/admin/api/session", get(auth::session_info))
         .route("/admin/api/logout", post(auth::logout))
         .route("/admin/api/dashboard", get(api::dashboard))
+        .route("/admin/api/alerts", get(api::alerts))
         .route("/admin/api/providers", get(api::providers))
         .route("/admin/api/models", get(api::models))
         .route("/admin/api/models/refresh", post(api::refresh_models))
@@ -307,6 +314,14 @@ pub fn router(state: AdminState) -> Router {
             get(api::checkins).post(api::run_all_checkins),
         )
         .route("/admin/api/usage", get(api::usage))
+        .route(
+            "/admin/api/api-keys",
+            get(api::api_keys).post(api::create_api_key),
+        )
+        .route(
+            "/admin/api/api-keys/{id}",
+            axum::routing::delete(api::delete_api_key),
+        )
         .route(
             "/admin/api/accounts",
             get(api::list_accounts).post(api::create_account),
@@ -357,6 +372,14 @@ pub fn router(state: AdminState) -> Router {
         .route(
             "/admin/api/auth/joycode/session",
             post(api::import_joycode_session),
+        )
+        .route(
+            "/admin/api/auth/lingxi/session",
+            post(api::import_lingxi_session),
+        )
+        .route(
+            "/admin/api/auth/dumate/session",
+            post(api::import_dumate_session),
         )
         .route(
             "/admin/api/auth/trae/session",

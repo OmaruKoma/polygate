@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-use crate::account_service::{AccountUpdate, CreateAccount};
+use crate::account_service::{AccountService, AccountUpdate, CreateAccount};
 use crate::accounts::Account;
 use crate::config::{ProviderKind, Region};
 use crate::error::GatewayError;
@@ -1096,6 +1096,168 @@ pub async fn persist_joycode_session(
     let account = state.accounts.create(request).await?;
     state
         .accounts
+        .record_auth_status(&account.id, crate::accounts::AuthStatus::Valid, None)
+        .await?;
+    Ok(account)
+}
+
+/// Upsert the Lingxi account outside the admin surface, so the CLI can import
+/// an access/refresh chain against the same database without a running server.
+///
+/// The chain is single-chain: re-importing the same seed (matched by the
+/// access+refresh fingerprint) rotates that row's credential instead of creating
+/// a copy, so a re-seed after a desktop re-login updates the stored pair.
+pub async fn upsert_lingxi_credential(
+    accounts: &AccountService,
+    credential: &crate::providers::lingxi::LingxiCredential,
+    requested_name: Option<&str>,
+) -> Result<(Account, String), GatewayError> {
+    let external_id = format!("lingxi:cn:{}", credential.fingerprint());
+    let requested_name = requested_name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(64).collect::<String>())
+        .unwrap_or_else(|| {
+            let label = if credential.account.is_empty() {
+                "lingxi".to_string()
+            } else {
+                credential.account.clone()
+            };
+            format!("Lingxi {label}")
+        });
+    let metadata = json!({
+        "realm": "cn",
+        "auth_source": "seed-import",
+    });
+
+    if let Some(existing) = accounts
+        .find_by_external(ProviderKind::Lingxi, Region::Cn, &external_id)
+        .await?
+    {
+        let secret = crate::accounts::Credential::from_value(credential.to_json());
+        match accounts
+            .credentials()
+            .status(&existing.id)
+            .await?
+            .and_then(|status| status.revision)
+        {
+            Some(revision) => {
+                accounts
+                    .credentials()
+                    .update(&existing.id, &secret, revision)
+                    .await?;
+            }
+            None => {
+                accounts.credentials().save(&existing.id, &secret).await?;
+            }
+        }
+        let updated = accounts
+            .update(
+                &existing.id,
+                AccountUpdate {
+                    name: Some(requested_name),
+                    metadata: Some(metadata),
+                    ..AccountUpdate::default()
+                },
+            )
+            .await?;
+        accounts
+            .record_auth_status(&existing.id, crate::accounts::AuthStatus::Valid, None)
+            .await?;
+        return Ok((updated, "not probed".to_string()));
+    }
+
+    let mut request = CreateAccount::new(
+        ProviderKind::Lingxi,
+        Region::Cn,
+        requested_name,
+        Some(credential.to_json()),
+    );
+    request.provider = "lingxi-cn".to_string();
+    request.external_id = Some(external_id);
+    request.metadata = metadata;
+    let account = accounts.create(request).await?;
+    accounts
+        .record_auth_status(&account.id, crate::accounts::AuthStatus::Valid, None)
+        .await?;
+    Ok((account, "not probed".to_string()))
+}
+
+/// Upsert a DuMate account outside the admin surface. The bearer is single
+/// (valid ~18 h); re-importing the same token updates that row instead of
+/// creating a copy. A different bearer (a re-minted token) creates a new row
+/// keyed by its fingerprint.
+pub async fn upsert_dumate_credential(
+    accounts: &AccountService,
+    credential: &crate::providers::dumate::DumateCredential,
+    requested_name: Option<&str>,
+) -> Result<Account, GatewayError> {
+    let external_id = format!("dumate:cn:{}", credential.account_id);
+    let requested_name = requested_name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(64).collect::<String>())
+        .unwrap_or_else(|| {
+            let label = if credential.account_id.is_empty() {
+                credential.fingerprint()
+            } else {
+                credential.account_id.clone()
+            };
+            format!("DuMate {label}")
+        });
+    let metadata = json!({
+        "realm": "cn",
+        "auth_source": "bearer-import",
+    });
+
+    let secret = crate::accounts::Credential::from_value(credential.to_json());
+    if let Some(existing) = accounts
+        .find_by_external(ProviderKind::Dumate, Region::Cn, &external_id)
+        .await?
+    {
+        match accounts
+            .credentials()
+            .status(&existing.id)
+            .await?
+            .and_then(|status| status.revision)
+        {
+            Some(revision) => {
+                accounts
+                    .credentials()
+                    .update(&existing.id, &secret, revision)
+                    .await?;
+            }
+            None => {
+                accounts.credentials().save(&existing.id, &secret).await?;
+            }
+        }
+        let updated = accounts
+            .update(
+                &existing.id,
+                AccountUpdate {
+                    name: Some(requested_name),
+                    metadata: Some(metadata),
+                    ..AccountUpdate::default()
+                },
+            )
+            .await?;
+        accounts
+            .record_auth_status(&existing.id, crate::accounts::AuthStatus::Valid, None)
+            .await?;
+        return Ok(updated);
+    }
+
+    let mut request = CreateAccount::new(
+        ProviderKind::Dumate,
+        Region::Cn,
+        requested_name,
+        Some(credential.to_json()),
+    );
+    request.provider = "dumate-cn".to_string();
+    request.external_id = Some(external_id);
+    request.metadata = metadata;
+    let account = accounts.create(request).await?;
+    accounts
         .record_auth_status(&account.id, crate::accounts::AuthStatus::Valid, None)
         .await?;
     Ok(account)

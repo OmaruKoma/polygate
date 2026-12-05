@@ -1047,4 +1047,134 @@ mod cors {
             Some("*")
         );
     }
+    #[test]
+    fn config_and_managed_keys_are_both_accepted_and_attributed() {
+        let auth = ApiKeyAuth::new(vec!["config-key-0123456789".to_string()]).expect("config key");
+        let config = auth
+            .identify("config-key-0123456789")
+            .expect("config match");
+        assert!(config.api_key_id.is_none());
+
+        auth.set_dynamic(vec![(
+            "managed-id".to_string(),
+            crate::security::hash_token("pgk-managed-value-0123456789"),
+        )]);
+        let managed = auth
+            .identify("pgk-managed-value-0123456789")
+            .expect("managed match");
+        assert_eq!(managed.api_key_id.as_deref(), Some("managed-id"));
+
+        // Removing the row revokes it immediately; the config key survives.
+        auth.set_dynamic(Vec::new());
+        assert!(!auth.verify("pgk-managed-value-0123456789"));
+        assert!(auth.verify("config-key-0123456789"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// First-frame sniffing
+// ---------------------------------------------------------------------------
+
+mod first_frame {
+    use std::time::Duration;
+
+    use futures_util::StreamExt;
+
+    use super::super::{prefetch_first_payload_within, Prefetch};
+    use crate::error::ErrorKind;
+    use crate::protocol::{StreamError, StreamEvent};
+    use crate::providers::ChatStream;
+
+    fn start() -> StreamEvent {
+        StreamEvent::start("resp-1", None, "mock-model")
+    }
+
+    #[tokio::test]
+    async fn content_before_the_budget_returns_a_ready_prefix() {
+        let events = vec![Ok(start()), Ok(StreamEvent::text_delta("hi"))];
+        let stream: ChatStream = Box::pin(futures_util::stream::iter(events));
+        match prefetch_first_payload_within(stream, Duration::from_secs(5))
+            .await
+            .expect("prefetch")
+        {
+            Prefetch::Ready(prefix, _) => assert_eq!(prefix.len(), 2),
+            Prefetch::Slow(..) => panic!("content should be ready"),
+        }
+    }
+
+    #[tokio::test]
+    async fn silence_expiring_the_budget_is_not_an_error() {
+        // Start then nothing: a slow thinking model must keep its attempt,
+        // not be replaced or turned into a timeout.
+        let events = vec![Ok(start())];
+        let stream: ChatStream =
+            Box::pin(futures_util::stream::iter(events).chain(futures_util::stream::pending()));
+        match prefetch_first_payload_within(stream, Duration::from_millis(1))
+            .await
+            .expect("prefetch")
+        {
+            Prefetch::Slow(prefix, _) => assert_eq!(prefix.len(), 1),
+            Prefetch::Ready(..) => panic!("no content was produced"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_terminal_error_before_content_becomes_a_dispatch_error() {
+        let events = vec![
+            Ok(start()),
+            Ok(StreamEvent::Error {
+                error: StreamError::new(ErrorKind::QuotaExhausted, "no quota"),
+            }),
+        ];
+        let stream: ChatStream = Box::pin(futures_util::stream::iter(events));
+        let error = match prefetch_first_payload_within(stream, Duration::from_secs(5)).await {
+            Err(error) => error,
+            Ok(_) => panic!("an error frame must not pass through"),
+        };
+        assert_eq!(error.kind, ErrorKind::QuotaExhausted);
+    }
+
+    #[tokio::test]
+    async fn a_finish_without_content_is_an_empty_completion() {
+        let events = vec![
+            Ok(start()),
+            Ok(StreamEvent::Finish {
+                reason: crate::protocol::FinishReason::Stop,
+            }),
+        ];
+        let stream: ChatStream = Box::pin(futures_util::stream::iter(events));
+        let error = match prefetch_first_payload_within(stream, Duration::from_secs(5)).await {
+            Err(error) => error,
+            Ok(_) => panic!("an empty completion must not look successful"),
+        };
+        assert_eq!(error.kind, ErrorKind::UpstreamServer);
+    }
+
+    #[tokio::test]
+    async fn a_content_filter_finish_is_a_real_outcome() {
+        let events = vec![
+            Ok(start()),
+            Ok(StreamEvent::Finish {
+                reason: crate::protocol::FinishReason::ContentFilter,
+            }),
+        ];
+        let stream: ChatStream = Box::pin(futures_util::stream::iter(events));
+        match prefetch_first_payload_within(stream, Duration::from_secs(5))
+            .await
+            .expect("filter refusal is terminal, not retryable")
+        {
+            Prefetch::Ready(prefix, _) => assert_eq!(prefix.len(), 2),
+            Prefetch::Slow(..) => panic!("a terminal frame is not silence"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_closes_without_content_is_truncation() {
+        let stream: ChatStream = Box::pin(futures_util::stream::iter(vec![Ok(start())]));
+        let error = match prefetch_first_payload_within(stream, Duration::from_secs(5)).await {
+            Err(error) => error,
+            Ok(_) => panic!("an unfinished stream must not look successful"),
+        };
+        assert_eq!(error.kind, ErrorKind::UpstreamServer);
+    }
 }

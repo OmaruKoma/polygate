@@ -52,9 +52,37 @@ User-Agent 保持 `polygate/<version>`：上游只校验 `loomy-version`，不�
 | 工具调用 | 已实现（未实测） | `tools` / `tool_choice` 原样透传，响应映射为 `ToolCall` |
 | 额度 | LiveVerified | `points/records` → `credits`；`remaining = availableBalance`，`total = balance + dailyBalance` |
 | 会话续期 | Unsupported | 无 refresh token，只能重新导入 |
-| 签到 / 领奖 | Unsupported | 不实现（每日额度由上游自动刷新） |
+| 签到 / 领奖 | LiveVerified | Loomy 2.0 新增每日签到（`points/daily-check-in`）；默认关闭，`checkin.claim_enabled = "true"` 后每天 +5000 分；免费积分领取若触发人机验证则改为失败并提示在客户端领一次 |
 | 原生会话 / 取消 / Agent Task | Unsupported | 上游无对应接口 |
 | 图片/视频模型 | 未接入 | 目录里的 `type == "image"` 条目不进入 `/v1/models` |
+
+## 3.1 Loomy 2.0 变化（2026-12-04）
+
+PC 客户端升级到 `Loomy 2.0.0`（`loomy-desktop-v2`），协议分成了两套：
+
+| 用途 | 地址 | 鉴权 |
+| --- | --- | --- |
+| 模型网关 | `https://loomyad.xunfei.cn/api/v1` | `Authorization: Bearer <session>` + `loomy-version` + `traceparent` |
+| 业务/积分 | `https://loomy.xunfei.cn/api/workspace` | 仅 `token: <session>` + `X-Loomy-Client: loomy-desktop/2.0.0`，**忽略 Bearer** |
+
+- 额度：`GET /api/workspace/auth/points-summary` →
+  `{success, data:{permanent, daily, dailyCheckIn:{status,amount,businessDate,resetsAt}}}`。
+  可用 = `permanent + daily`。
+- 签到：`POST /api/workspace/points/daily-check-in` body `{"businessDate":"YYYY-MM-DD"}`，
+  同一天幂等；已实测 `status:"claimed", amount:5000`。
+  **签到属于免费积分领取，走 reward verification**：客户端调用时带 `reward:true`，
+  风险命中会返回 `FREE_REWARD_VERIFICATION_REQUIRED` + GT4 挑战，必须在 Loomy
+  窗口里人工完成。纯接口自动化解不了这个验证码；PolyGate 遇到该响应会记一次
+  失败并提示“在客户端领一次”，不重试。日期不符返回
+  `DAILY_CHECK_IN_DATE_CHANGED`（409）。
+- 模型目录：`GET /api/v1/models` 仍是 13 条（10 聊天 + 3 图像/视频），新增
+  `reasoning_efforts`、`is_default_model` 等字段。
+- **未解决**：`POST /api/v1/chat/completions` 用登录 session 直连时，服务端等待
+  约 60 秒后连接被重置（`no_provider_error` 只在 span 缺失时出现）。客户端并不直接用
+  登录 session 调模型，而是先 `POST /api/workspace/auth/model-session` 换取短期模型
+  凭证；这一步用当前导入的 session 返回 401，说明它要求的是浏览器态登录，而不是
+  客户端 `.info` 里的那个 session。因此 PolyGate 现有的“导入 session 直接聊天”在
+  2.0 上暂时不可用，需要客户端完成一次登录后再取新凭证。
 
 2026-10-30 实测（CN 账号）：
 
@@ -76,6 +104,11 @@ enabled = true
 name = "Loomy CN"
 verification = "experimental"
 ```
+
+2.0 的会话在 `~/.loomy/Cache/official-models/session.enc`（Electron safeStorage
+v10 加密）。`tools/loomy-extract.cmd` 会解密并写出 `tools/loomy-account.json`
+（`session` / `userid` / `expires_at`）；`tools/loomy-login.cmd` 在此基础上
+登录 PolyGate 并调用导入接口，一步完成换会话（双击时会提示输入管理密码）：
 
 会话通过管理台导入：**Loomy → 添加账号 → 粘贴 session（可填 userid）**，
 对应 `POST /admin/api/auth/loomy/session`。

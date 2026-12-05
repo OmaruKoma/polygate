@@ -12,6 +12,7 @@
     flowKind: null,
     flowTimer: null,
     flowPopup: null,
+    newApiKey: null,
   };
 
   const PROVIDERS = {
@@ -68,7 +69,7 @@
         "Loomy 没有浏览器授权入口：登录会话只能从官方桌面客户端的 auth-session.json 里取出（14 天有效、无刷新令牌）。PolyGate 只保存这个会话，不保存手机号或密码，也不生成设备身份。",
       startLabel: "导入会话",
       successToast: "Loomy 账号已导入",
-      supportsCheckin: false,
+      supportsCheckin: true,
       sessionImport: true,
       sessionPath: "loomy",
       sessionPattern: "^[0-9a-zA-Z._-]{16,512}$",
@@ -117,6 +118,32 @@
       sessionPath: "joycode",
       cnLoginOnly: true,
       regionHint: "JoyCode 只有 joycode-cn 一个部署，站点固定为 CN。",
+    },
+    lingxi: {
+      label: "Lingxi",
+      authPath: "lingxi",
+      siteNote:
+        "灵犀AI助手（中国移动）没有浏览器授权入口：登录态是桌面客户端 SSO 登录产出的 access/refresh 单链（v2_agent_ 令牌对）。PolyGate 只保存这对令牌并自动轮换，不接触账号密码，也不生成设备身份。注意：桌面端与网关只能一方持有这条链，桌面重新登录会顶掉网关的对，需要重新导入。短信登录产出的令牌没有模型通道，不能用于导入。",
+      startLabel: "导入种子",
+      successToast: "Lingxi 账号已导入",
+      supportsCheckin: true,
+      seedImport: true,
+      sessionPath: "lingxi",
+      cnLoginOnly: true,
+      regionHint: "灵犀只有 ai.soho.komect.com 一个部署，站点固定为 CN。",
+    },
+    dumate: {
+      label: "DuMate",
+      authPath: "dumate",
+      siteNote:
+        "DuMate（百度）走云端 OpenAI 兼容网关，工具调用是真的。没有浏览器授权入口：凭据是桌面客户端从控制台会话换来的 personal gateway bearer（Authorization: Bearer，约 18 小时有效）。PolyGate 只保存这个 bearer、账号/设备标识和可选的控制台 Cookie，不接触账号密码。带上 Cookie 会显示积分并启用每日签到（+500 分）；bearer 过期后需在客户端重新登录再抓一次重新导入（约一天一换）。",
+      startLabel: "导入 bearer",
+      successToast: "DuMate 账号已导入",
+      supportsCheckin: true,
+      seedImport: true,
+      sessionPath: "dumate",
+      cnLoginOnly: true,
+      regionHint: "DuMate 只有 dumate-svc.baidu.com 一个部署，站点固定为 CN。",
     },
     officeace: {
       label: "OfficeAce",
@@ -350,6 +377,7 @@
     models: ["模型管理", "原生模型目录、别名与多目标路由"],
     checkins: ["签到管理", "签到记录与一键签到"],
     usage: ["用量统计", "已记录的下游请求"],
+    alerts: ["告警中心", "积分过期、登录凭据过期与上游稳定性"],
     logs: ["请求日志", "请求元数据与清理策略（不含提示词与凭据）"],
     settings: ["系统设置", "实例与安全信息"],
   };
@@ -382,6 +410,7 @@
       models: renderModels,
       checkins: renderCheckins,
       usage: renderUsage,
+      alerts: renderAlerts,
       logs: renderLogs,
       settings: renderSettings,
     }[view];
@@ -691,6 +720,13 @@
              <label>login_type（可选）<input id="flow-login-type" spellcheck="false" autocomplete="off" placeholder="PIN_JD_CLOUD"></label>
              <p class="hint">在 <code>~/.joycode/auth.json</code> 取 <code>tokens.access_token</code>（与 refresh_token 相同）、<code>tenant</code>、<code>login_type</code>。不填可默认 JD / PIN_JD_CLOUD。</p>`
           : ""}
+        ${provider.seedImport
+          ? (provider.authPath === "dumate"
+              ? `<label>种子（key=value 行）<textarea id="flow-seed" rows="6" spellcheck="false" autocomplete="off" placeholder="access_token=99a56bbf-...&#10;account_id=94e28884...&#10;device_id=1|windows....&#10;console_cookie=BDUSS=...; bce-user-info=...&#10;expires_at=1796..."></textarea></label>
+                 <p class="hint">DuMate 的 bearer 从桌面客户端进程内存取（约 18 小时有效）。access_token 必填；account_id / device_id 建议带上（对应 X-Dumate-Account-Id / X-Dumate-Device-Id）；console_cookie（完整 Cookie 头，含 bce-user-info）可选，填了才显示积分并启用每日签到（+500 分，Baidu points 账）；expires_at 是 epoch 秒，可省。过期后重抓再导入。</p>`
+              : `<label>种子（key=value 行）<textarea id="flow-seed" rows="7" spellcheck="false" autocomplete="off" placeholder="account=13616509143&#10;access_token=v2_agent_...&#10;access_expires_at=...&#10;refresh_token=v2_agent_...&#10;refresh_expires_at=..."></textarea></label>
+                 <p class="hint">从桌面客户端 SSO 登录环境导出：account/access_token/access_expires_at/refresh_token/refresh_expires_at 五行（gw_base 可带可不带）。access 约 2 小时、refresh 约 48 小时；每次刷新轮换两枚令牌。短信登录产出的令牌没有模型通道，不能导入。</p>`)
+          : ""}
         ${provider.needsDeviceIds
           ? `<label>machineId（客户端 machine id）<input id="flow-machine" maxlength="128" spellcheck="false" placeholder="Trae 的 telemetry.machineId，通常 64 位十六进制"></label>
              <label>deviceId（客户端 device id）<input id="flow-device" maxlength="128" spellcheck="false" placeholder="Trae 的 deviceId，通常是纯数字"></label>
@@ -890,6 +926,33 @@
     }
   }
 
+  async function importLingxiSeed(modal, provider) {
+    const status = $("#flow-status", modal);
+    const seed = $("#flow-seed", modal).value.trim();
+    const name = $("#flow-name", modal).value.trim();
+    if (!/^access_token=/m.test(seed) && !/^token=/m.test(seed)) {
+      status.textContent = "种子需要包含 access_token 行。";
+      return;
+    }
+    if (provider.authPath !== "dumate" && !/^refresh_token=/m.test(seed)) {
+      status.textContent = "种子需要包含 access_token 与 refresh_token 两行。";
+      return;
+    }
+    status.textContent = `正在向 ${provider.label} 校验种子…`;
+    try {
+      const result = await api(`/admin/api/auth/${provider.sessionPath}/session`, {
+        method: "POST",
+        body: JSON.stringify({ seed, name: name || null }),
+      });
+      await refreshModelsQuietly();
+      toast(`${provider.successToast}${importedSessionSummary(result)}`, "ok");
+      closeModal();
+      renderRoute();
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  }
+
   async function refreshModelsQuietly() {
     try {
       await api("/admin/api/models/refresh", { method: "POST" });
@@ -903,6 +966,9 @@
     const status = $("#flow-status", modal);
     if (provider.ptKeyImport) {
       return importPtKey(modal, provider);
+    }
+    if (provider.seedImport) {
+      return importLingxiSeed(modal, provider);
     }
     if (provider.oauthPairImport) {
       return importOAuthPair(modal, provider);
@@ -1504,6 +1570,104 @@
     });
   }
 
+  async function renderAlerts(container) {
+    const data = await api("/admin/api/alerts");
+    const alerts = data.alerts || [];
+    const counts = data.counts || {};
+    const windows = data.windows || {};
+    const severityBadge = (severity) =>
+      severity === "critical"
+        ? '<span class="badge bad">严重</span>'
+        : severity === "warning"
+          ? '<span class="badge warn">警告</span>'
+          : '<span class="badge muted">提示</span>';
+    const ruleLabel = {
+      points_expiring: "积分过期",
+      token_expiring: "凭据过期",
+      upstream_unstable: "上游稳定性",
+    };
+    const points = data.expiring_points || [];
+    const credentials = data.expiring_credentials || [];
+    const unstable = data.unstable_providers || [];
+    container.innerHTML = `
+      <div class="grid cards three">
+        ${statCard("积分过期", `${counts.points_expiring || 0}`, `未来 ${windows.points_days || 7} 天内的未用积分`)}
+        ${statCard("凭据过期", `${counts.token_expiring || 0}`, `未来 ${windows.token_days || 3} 天内到期`)}
+        ${statCard("上游稳定性", `${counts.upstream_unstable || 0}`, `最近 ${windows.stability_hours || 24}h 错误率异常`)}
+      </div>
+      <div class="card">
+        <div class="section-head"><h2>告警（${counts.total || 0}）</h2><span class="muted">严重 ${counts.critical || 0} 条 · 只读，不改变账号状态</span></div>
+        ${alerts.length
+          ? `<div class="table-wrap"><table><thead><tr><th>级别</th><th>规则</th><th>说明</th><th>对象</th></tr></thead><tbody>
+            ${alerts
+              .map(
+                (alert) => `<tr>
+                  <td>${severityBadge(alert.severity)}</td>
+                  <td class="tiny">${esc(ruleLabel[alert.rule] || alert.rule)}</td>
+                  <td class="tiny">${esc(alert.message)}</td>
+                  <td class="tiny">${esc(alert.scope)}</td>
+                </tr>`,
+              )
+              .join("")}
+          </tbody></table></div>`
+          : `<div class="empty"><strong>暂无告警</strong>积分、凭据与上游都在正常范围内。</div>`}
+      </div>
+      <div class="grid two">
+        <div class="card">
+          <h2>即将过期的积分</h2>
+          ${points.length
+            ? `<div class="table-wrap"><table><thead><tr><th>账号</th><th>项目</th><th>剩余</th><th>到期</th></tr></thead><tbody>
+              ${points
+                .map(
+                  (point) => `<tr>
+                    <td><span class="strong">${esc(point.account_name)}</span><div class="tiny">${esc(point.kind)}</div></td>
+                    <td class="tiny">${esc(point.label)}</td>
+                    <td class="tiny">${formatCredits(point.remaining)}</td>
+                    <td class="tiny">${fmtDate(point.expires_at)}</td>
+                  </tr>`,
+                )
+                .join("")}
+            </tbody></table></div>`
+            : `<div class="empty"><strong>没有即将过期的积分</strong>当前额度快照里没有 7 天内到期的余额。</div>`}
+        </div>
+        <div class="card">
+          <h2>即将过期的登录凭据</h2>
+          ${credentials.length
+            ? `<div class="table-wrap"><table><thead><tr><th>账号</th><th>Provider</th><th>到期</th></tr></thead><tbody>
+              ${credentials
+                .map(
+                  (item) => `<tr>
+                    <td><span class="strong">${esc(item.account_name)}</span><div class="tiny">${esc(item.account_id.slice(0, 8))}</div></td>
+                    <td class="tiny">${esc(item.kind)}${item.renewable ? ' · 自动续期' : ''}</td>
+                    <td class="tiny">${fmtDate(item.expires_at)}</td>
+                  </tr>`,
+                )
+                .join("")}
+            </tbody></table></div>`
+            : `<div class="empty"><strong>没有即将过期的凭据</strong>令牌要么没有到期时间，要么还在安全窗口内。</div>`}
+        </div>
+      </div>
+      <div class="card">
+        <div class="section-head"><h2>上游稳定性</h2><span class="muted">最近 ${windows.stability_hours || 24}h 请求日志</span></div>
+        ${unstable.length
+          ? `<div class="table-wrap"><table><thead><tr><th>Provider</th><th>请求</th><th>失败</th><th>错误率</th><th>平均延迟</th><th>最近成功</th></tr></thead><tbody>
+            ${unstable
+              .map(
+                (stat) => `<tr>
+                  <td class="tiny">${esc(stat.provider)}</td>
+                  <td class="tiny">${stat.requests}</td>
+                  <td class="tiny">${stat.failures}</td>
+                  <td class="tiny">${stat.requests ? ((stat.failures / stat.requests) * 100).toFixed(0) + "%" : "—"}</td>
+                  <td class="tiny">${Math.round(stat.avg_latency_ms || 0)} ms</td>
+                  <td class="tiny">${stat.last_success_at ? fmtDate(stat.last_success_at) : "从未成功"}</td>
+                </tr>`,
+              )
+              .join("")}
+          </tbody></table></div>`
+          : `<div class="empty"><strong>上游稳定</strong>窗口内没有错误率异常或零成功的渠道。</div>`}
+      </div>`;
+  }
+
   async function renderLogs(container) {
     const data = await api("/admin/api/logs?limit=200");
     const items = data.items || [];
@@ -1679,7 +1843,35 @@
     const providers = await api("/admin/api/providers")
       .then((data) => data.items || [])
       .catch(() => []);
+    const keyData = await api("/admin/api/api-keys").catch(() => ({
+      items: [],
+      config: {},
+      enabled_keys: 0,
+    }));
+    const configUsage = keyData.config || {};
+    const keyRows = (keyData.items || [])
+      .map(
+        (item) => `<tr>
+          <td><span class="strong">${esc(item.name)}</span><div class="tiny">${esc(item.prefix)}</div></td>
+          <td>${item.enabled ? '<span class="badge ok">启用</span>' : '<span class="badge muted">停用</span>'}</td>
+          <td>${Number(item.requests || 0)}</td>
+          <td class="tiny">${formatTokens(item.input_tokens)} / ${formatTokens(item.output_tokens)}</td>
+          <td class="tiny">${item.last_used_at ? fmtDate(item.last_used_at) : "—"}</td>
+          <td class="tiny">${fmtDate(item.created_at)}</td>
+          <td><button class="btn small" data-delete-key="${esc(item.id)}" data-key-name="${esc(item.name)}">删除</button></td>
+        </tr>`,
+      )
+      .join("");
     container.innerHTML = `
+      ${state.newApiKey
+        ? `<div class="card">
+            <h2>新密钥（只显示一次）</h2>
+            <p class="hint">复制保存；刷新或离开页面后无法再次查看。客户端把这段填进 API Key。</p>
+            <label>${esc(state.newApiKey.name)}<input id="new-api-key" readonly value="${esc(state.newApiKey.key)}"></label>
+            <button class="btn" id="copy-new-key">复制</button>
+            <button class="btn" id="dismiss-new-key">我已保存</button>
+          </div>`
+        : ""}
       <div class="grid two">
         <div class="card">
           <h2>实例</h2>
@@ -1698,6 +1890,27 @@
       </div>
       <div class="card">
         <div class="section-head">
+          <h2>网关 API 密钥</h2>
+          <span class="muted">${Number(keyData.enabled_keys || 0)} 个可用</span>
+        </div>
+        <p class="hint">给不同客户端分配独立 Key；只存 SHA-256，明文只在创建时显示一次。删除立即生效，无需重启。配置文件/环境变量里的 Key 不可在此删除，计入下方“配置文件 / 历史”。</p>
+        <label>名称<input id="api-key-name" maxlength="64" placeholder="例如 qoder / zed / 手机"></label>
+        <button class="btn primary" id="api-key-create">生成并添加</button>
+        <div class="table-wrap"><table><thead><tr><th>名称</th><th>状态</th><th>调用次数</th><th>Tokens（入 / 出）</th><th>最近使用</th><th>创建</th><th></th></tr></thead><tbody>
+          ${keyRows}
+          <tr>
+            <td><span class="strong">配置文件 / 历史</span><div class="tiny">不可在此删除</div></td>
+            <td><span class="badge muted">bootstrap</span></td>
+            <td>${Number(configUsage.requests || 0)}</td>
+            <td class="tiny">${formatTokens(configUsage.input_tokens)} / ${formatTokens(configUsage.output_tokens)}</td>
+            <td class="tiny">${configUsage.last_used_at ? fmtDate(configUsage.last_used_at) : "—"}</td>
+            <td class="tiny">—</td>
+            <td></td>
+          </tr>
+        </tbody></table></div>
+      </div>
+      <div class="card">
+        <div class="section-head">
           <h2>接入状态</h2>
           <span class="muted">${providers.length} 个 Provider 已注册</span>
         </div>
@@ -1708,6 +1921,60 @@
           <p class="hint">「已实测」= 用真实账号端到端验证过；「实验性」= 协议已实现，仅有 Mock 或部分实测；「未验证」= 无可用账号。额度未知时显示「未知」，不会写成 0。</p>`
           : `<div class="empty"><strong>没有已注册的 Provider</strong>在 config.toml 中添加并重启网关。</div>`}
       </div>`;
+
+    $("#api-key-create")?.addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      const name = $("#api-key-name")?.value.trim() || "";
+      if (!name) {
+        toast("先填一个名称", "error");
+        return;
+      }
+      button.disabled = true;
+      try {
+        const result = await api("/admin/api/api-keys", {
+          method: "POST",
+          body: JSON.stringify({ name }),
+        });
+        state.newApiKey = { name: result.item.name, key: result.key };
+        toast("密钥已生成，只显示这一次", "ok");
+        renderRoute();
+      } catch (error) {
+        toast(error.message, "error");
+        button.disabled = false;
+      }
+    });
+    $$("[data-delete-key]", container).forEach((button) =>
+      button.addEventListener("click", async () => {
+        if (!window.confirm(`删除密钥「${button.dataset.keyName}」？使用它的客户端会立即失败。`)) return;
+        button.disabled = true;
+        try {
+          await api(`/admin/api/api-keys/${encodeURIComponent(button.dataset.deleteKey)}`, {
+            method: "DELETE",
+          });
+          toast("密钥已删除", "ok");
+          renderRoute();
+        } catch (error) {
+          toast(error.message, "error");
+          button.disabled = false;
+        }
+      }),
+    );
+    $("#copy-new-key")?.addEventListener("click", async () => {
+      if (!state.newApiKey) return;
+      try {
+        await navigator.clipboard.writeText(state.newApiKey.key);
+        toast("已复制", "ok");
+      } catch (_) {
+        const input = $("#new-api-key");
+        input?.select();
+        document.execCommand("copy");
+        toast("已选中，按 Ctrl+C 复制");
+      }
+    });
+    $("#dismiss-new-key")?.addEventListener("click", () => {
+      state.newApiKey = null;
+      renderRoute();
+    });
   }
 
   function providerRow(provider) {
