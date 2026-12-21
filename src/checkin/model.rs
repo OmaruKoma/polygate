@@ -153,11 +153,22 @@ impl CheckinErrorCategory {
         }
     }
 
-    /// Only a definitive, side-effect-free rejection is worth an automatic
-    /// retry. Timeout/transport/upstream failures land in `Unknown`, which the
-    /// automatic loop never retries.
+    /// Categories an automatic run may retry while the attempt budget lasts.
+    ///
+    /// This is only consulted for rows that settled as `Failed`: an executor
+    /// reports `Failed` only when it knows the day's grant was *not* applied
+    /// (a read-only pre-check failed, or the upstream refused the claim). An
+    /// ambiguous write is reported as `Unknown` through the error path and is
+    /// never retried blindly. So transport/upstream/timeout are safe here as
+    /// long as every executor upholds that distinction.
     pub fn is_auto_retryable(self) -> bool {
-        matches!(self, CheckinErrorCategory::RateLimit)
+        matches!(
+            self,
+            CheckinErrorCategory::RateLimit
+                | CheckinErrorCategory::Transport
+                | CheckinErrorCategory::Upstream
+                | CheckinErrorCategory::Timeout
+        )
     }
 }
 

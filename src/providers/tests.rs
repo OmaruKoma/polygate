@@ -478,3 +478,28 @@ fn unsupported_capability_lookup_returns_a_classified_error() {
         Some(VerificationState::Experimental)
     );
 }
+
+#[test]
+fn input_estimate_grows_with_context_and_tools() {
+    use crate::protocol::{ChatMessage, ToolDefinition};
+    let mut small = ChatRequest::new("m", vec![ChatMessage::user("hi")]);
+    let mut big = ChatRequest::new(
+        "m",
+        vec![
+            ChatMessage::user("x".repeat(40_000)),
+            ChatMessage::system("y".repeat(40_000)),
+        ],
+    );
+    big.tools = vec![ToolDefinition::new(
+        "run_command",
+        serde_json::json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+    )];
+    let small_tokens = estimated_input_tokens(&small);
+    let big_tokens = estimated_input_tokens(&big);
+    assert!(big_tokens > small_tokens);
+    // 80k ASCII bytes at 4 bytes/token is roughly 20k tokens; the estimate is
+    // deliberately coarse but must land in the same order of magnitude.
+    assert!((18_000..=24_000).contains(&big_tokens), "{big_tokens}");
+    small.messages.clear();
+    assert_eq!(estimated_input_tokens(&small), small.model.len() as u64 / 4);
+}

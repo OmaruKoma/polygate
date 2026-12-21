@@ -36,6 +36,12 @@ pub struct LimitPolicy {
     /// Serialize requests that share one downstream session (and therefore one
     /// upstream session id). Different sessions are never blocked by each other.
     pub serialize_session: bool,
+    /// Minimum spacing between two starts on the same account. `Duration::ZERO`
+    /// disables it. Upstream risk engines (Raccoon `200109`) judge request
+    /// cadence, not just headers: a client resending a huge context several
+    /// times per second is flagged as machine traffic. Pacing the account is
+    /// the honest mitigation.
+    pub min_interval: Duration,
 }
 
 impl LimitPolicy {
@@ -51,6 +57,7 @@ impl LimitPolicy {
             // fourth burst request waits instead of failing immediately.
             queue_timeout: Duration::from_secs(75),
             serialize_session: true,
+            min_interval: Duration::ZERO,
         }
     }
 
@@ -63,6 +70,7 @@ impl LimitPolicy {
             window: Duration::ZERO,
             queue_timeout: Duration::from_secs(30),
             serialize_session: false,
+            min_interval: Duration::ZERO,
         }
     }
 
@@ -89,6 +97,10 @@ impl LimitPolicy {
 struct AccountState {
     semaphore: Arc<Semaphore>,
     starts: AsyncMutex<VecDeque<Instant>>,
+    /// Serializes starts on one account and remembers when the previous start
+    /// was admitted, so `min_interval` is enforced even across different
+    /// downstream sessions.
+    paced: AsyncMutex<Option<Instant>>,
 }
 
 /// Per-account limiter shared by every request through one gateway process.
@@ -130,6 +142,25 @@ impl AccountLimiter {
             }
             Err(_) => return Err(busy(account_id, "in-flight")),
         };
+
+        // Pace starts before consuming the window budget: a risk engine that
+        // watches cadence sees the spacing, while the window keeps its own
+        // semantics. Holding `paced` across the sleep means the next waiter
+        // measures from *this* start, so spacing holds under contention.
+        if !policy.min_interval.is_zero() {
+            let mut last = state.paced.lock().await;
+            let earliest = last.map(|started| started + policy.min_interval);
+            if let Some(earliest) = earliest {
+                let now = Instant::now();
+                if earliest > now {
+                    if earliest >= deadline {
+                        return Err(busy(account_id, "account pacing"));
+                    }
+                    sleep_until(earliest).await;
+                }
+            }
+            *last = Some(Instant::now());
+        }
 
         if policy.max_starts > 0 {
             let mut starts = state.starts.lock().await;
@@ -177,6 +208,7 @@ impl AccountLimiter {
                 Arc::new(AccountState {
                     semaphore: Arc::new(Semaphore::new(capacity)),
                     starts: AsyncMutex::new(VecDeque::new()),
+                    paced: AsyncMutex::new(None),
                 })
             })
             .clone()

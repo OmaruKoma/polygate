@@ -7018,3 +7018,1163 @@ GET  /admin/api/accounts?kind=suanlidou&region=cn → 1 条，auth_status valid
   冷却后可恢复。旧号 llilybug 的 DuMate 行保持 `enabled=0`。
 - **备份**：路由器 `config.toml.bak-20261205-remove-comate`、
   `polygate.db.bak-20261205-remove-comate`、旧二进制 `/tmp/polygate.0.2.82`（如存在）。
+
+## §128 SenseTime Raccoon（商汤小浣熊）Provider（0.2.84，2026-12-05）
+
+- **动机**：用户装了商汤小浣熊桌面版（`C:\Program Files\@raccoonoffice-desktop`），
+  要求把该渠道接入 PolyGate。参照 MIT 项目 `RobbsLuo/Coding2API` 的 `raccoon`
+  渠道协议，并用本机 `app.asar` grep 出的真实接口逐条对齐。
+- **协议面（双源对齐）**：网页同源 `https://xiaohuanxiong.com`，
+  `POST /api/web/llm/v2/chat/completions`（标准 OpenAI，SSE + tool_calls）、
+  `GET /api/web/llm/v2/model_catalog`（`data.categories[].models[]`，
+  `name`=上游 id）、`GET /api/web/points/v1/balance`（`available_points`，每请求
+  扣 1 分）、`GET /api/web/points/v2/bills?type=income`（`daily_grant` 行）、
+  `GET /api/web/auth/v1/user_info`（`trusted_device`/`needs_relogin`）、
+  `POST /api/web/auth/v1/devices_current_heartbeat`。
+- **凭据**：网页会话 JWT `xhx_token`（约 30 天、无刷新令牌），导入宽容（裸 JWT /
+  `access_token`/`token`/整段 Cookie）；`uid` 从 JWT `sub` 解析，身份
+  `raccoon:cn:<uid>`，重导入就地更新不重复。
+- **设备头**：聊天必带 `x-client-device-id` 等浏览器头族；设备 id 由 uid 稳定派生
+  （`dev<hex16>-<uuid>`，≤64 字节，超长会让 `devices_current_bind` 报 500），
+  不随机、不伪造。
+- **未知模型静默回落**：发请求前按目录校验 + 回包首帧比对 `model` 回显，不一致
+  直接 `ModelUnavailable`。
+- **风控分类**：业务码 `200108`/`200109`（HTTP 429 但非限流）→ `AccountDisabled`/
+  `Restricted`，先于 429 判定；`user_model_rate_limited`→`RateLimited`；余额不足→
+  `QuotaExhausted`；只认 `{"code":N}` 键值形态，裸数字不触发整号封禁。
+- **签到**：上游无领取接口，每日 `daily_grant` 只在当天首次网页登录补发。执行器
+  只读对账（`user_info` + `income` 流水），今天没 `daily_grant` 就报「需网页登录
+  一次」的可操作失败；**不代登录、不伪造发放**。`checkin.claim_enabled` 对它无意义
+  （纯只读）。
+- **改动文件**：
+  - 新增 `src/providers/raccoon/{mod,region,credential,models,quota,convert,events,http,provider,tests}.rs`；
+  - 新增 `src/checkin/raccoon.rs`（`RaccoonCheckinExecutor`）；
+  - `src/config/mod.rs`：`ProviderKind::Raccoon`（as_str/from_db_str/display_name）；
+  - `src/providers/mod.rs`：声明 + 导出 `RaccoonProvider`；
+  - `src/checkin/mod.rs`：声明 + 导出 `RaccoonCheckinExecutor`；
+  - `src/runtime/mod.rs`：build_registry 分支（`intl` 报配置错误）+ checkin 执行器臂；
+  - `src/admin/mod.rs`：路由 `/admin/api/auth/raccoon/session` + 导出 `upsert_raccoon_credential`；
+  - `src/admin/api/mod.rs`：`import_raccoon_session`（导入前只读探目录，成功后拉一次额度）+ checkin 白名单；
+  - `src/admin/account/mod.rs`：`upsert_raccoon_credential`（`raccoon:cn:<uid>` 幂等）；
+  - `web/app.js` + `web/index.html`：新增 Raccoon 侧栏与导入表单（token + 可选 uid）；
+  - `config.example.toml`、`docs/PROVIDERS.md`（§6.10 + §9 能力表）、`README.md`（表格）。
+- **验证（实际执行）**：
+  - `cargo build` 成功；
+  - `cargo clippy --all-targets -- -D warnings` 干净；
+  - `cargo fmt --check` 通过；
+  - `cargo test --lib`：**1084 passed**（较 §127 的 1045 多 39，均 raccoon 单元/集成测试：目录解析、SSE、模型回落、风控分类、额度、签到对账、设备头）。
+- **状态**：`experimental` —— 协议来自参考实现 + 官方 `app.asar` 双源对齐，mock
+  端到端通过；尚未用真实 `xhx_token` 在网关内跑完整套端到端，达 §13.4 条件后才可
+  升 `verified`。
+- **未做**：管理台无「登录」按钮（与 Loomy 一致，只粘 token）；未实现手机号+密码
+  登录轨道（合规边界：不代填、不保存账号密码）；未在路由器部署（需要用户先提供
+  真实 token）。
+
+## §129 Raccoon 真实令牌接入、令牌提取工具与路由器部署（0.2.84，2026-12-05）
+
+- **令牌来源（本机实测）**：官方 Electron 客户端把 SSO 会话明文写在
+  `%USERPROFILE%\.office-raccoon\agent\config\auth.json`
+  （`access_token`，JWT `iss=xiaohuanxiong.com/iam`、`sub=pu-01a18b1b-…`、
+  `exp` 约 +30 天）。网页层的 `electron_xhx_token` Cookie 仍落在
+  `<user-data>\Network\Cookies`（`v10`/DPAPI），但客户端运行时文件被独占，
+  连共享读都打不开，只能关客户端后拷副本。
+- **新增工具**：`tools/raccoon-extract.js` + `.cmd`。先读 `auth.json`（无需解密）；
+  没有时回退到 Cookie DB（Node 22.5+ `node:sqlite`，DPAPI 解 `v10`，
+  需先退出客户端或 `--kill`）。输出 `tools/raccoon-account.json`
+  （`token`/`uid`/`expires_at`/`office_identity`/`device_id_client`），已加入
+  `.gitignore`；`--print` 才打印明文。
+- **新增 CLI**：`polygate import-raccoon --seed-file <path> [--name]`，接受 JSON /
+  `key=value` / 裸 token；落库后立即拉一次额度写快照。`src/cli/mod.rs` 增加
+  `ImportRaccoon` 与 `raccoon_credential_from_seed`；`src/cli/tests.rs` 补两例
+  （解析 + 三种 seed 形态）。
+- **修复**：`RaccoonProvider` 原先只覆盖 `quota_with_context`，CLI 走 `quota()`
+  落到默认「不支持额度」；补了 `quota()` 委托，导入后额度正常。
+- **真实账号实测（网关在路由器 0.2.84）**：
+  - 导入：`imported Raccoon pu-01a18b1b-… quota: remaining=Some(6299.0)`；
+  - `/v1/models` 出现 7 个 `sn-*`（glm-5-3 / glm-5-3-flash / kimi-k3-1-pro /
+    qwen4-max / sensenova-6-8-flash / -flash-lite / deepseek-v4-1-flash-1017）；
+  - 非流式 `sn-glm-5-3` → 200，带 `reasoning_content`；
+  - SSE → 200，`delta.content` 逐帧；`tools` 调用 → `finish_reason=tool_calls`，
+    `arguments={"city": "北京"}`；
+  - 设备 id：网关派生值 `dev<hex16>-…` 与客户端自身 `clientDeviceId` 都能 200，
+    不需要伪造客户端设备。
+  - 签到对账：流水里 `biz_type=daily_grant`、`daily_makeup:7824436:2026120x`
+    可读到（只读，不领取）。
+- **部署**：交叉编译 `aarch64-unknown-linux-musl`，备份
+  `config.toml.bak-20261205-203723` / `polygate.db.bak-20261205-203723` /
+  `polygate.0.2.83.bak`，config 追加 `[[providers]] kind="raccoon"`，替换
+  `/usr/bin/polygate` 并 `import-raccoon`。`/health` 返回 `0.2.84`；
+  `/admin/static/app.js` 含 Raccoon 侧栏。
+- **状态**：仍为 `experimental`（§13.4 要求取消/错误恢复也实测，取消未单独测）；
+  README / `docs/PROVIDERS.md` §6.10 与 §9 表已改为「真实账号已验证目录/对话/
+  SSE/工具/额度」。
+- **验证**：`cargo build`、`cargo clippy --all-targets -- -D warnings`、
+  `cargo fmt --check` 干净；`cargo test --lib` **1086 passed**。
+
+## §130 Raccoon 取消补测并升 verified；DuMate 账号级限流冷却（0.2.85，2026-12-05）
+
+- **Raccoon 取消（§13.4 第 7 项）**：实机验证——对路由器网关发流式请求并
+  在 2 s 后 `--max-time 2` 截断，同一账号下一次请求立即 200；再补集成测试
+  `providers::raccoon::tests::dropping_the_stream_cancels_the_upstream_connection`，
+  通过 mock server 新增的「客户端关闭」观测点断言：drop 流后上游连接被关，
+  不是跑到底。测试支撑 `src/test_support.rs` 增加 `Server::disconnects()`、
+  `Reply::with_header()`、`Reply.headers`。
+- **Raccoon 升 `verified`**：§13.4 七项（授权/目录/普通/流式/工具/额度/错误与
+  取消）全部真实账号实测通过；`src/config/mod.rs` 的 `verification()` 缺省改为
+  `ProviderKind::Raccoon => Verification::Verified`（仍可用 `verification` 覆盖）。
+  `docs/PROVIDERS.md` §6.10 与 §9 能力表、`README.md`、`config.example.toml` 同步。
+- **DuMate「又限流」根因**：上游 `user_rate_limit_exceeded` 是**账号级**风控，
+  响应头 `Guard-Retry-After-Ms` 给出冷却时长（实测 31.4M ms ≈ 8.7 h，且同 IP
+  两个账号会被一起限）。此前：适配器只把它映射成 `RateLimited`、**没有解析**该
+  头；调度器 `classify_failure(RateLimited)=Retryable` 不给冷却；dispatch 同账号
+  重试 3 次、并对整池做「等 3 s 重试」最多 40 s。结果同一受限账号被反复选回，
+  每次要等上游约 40 s 才吐 429——表现为「又进用户级限流」。
+  - 修复：`dumate/http.rs` 解析 `Guard-Retry-After-Ms`（或标准 `Retry-After`），
+    写入 `GatewayError.retry_after`；`session_service/router.rs` 的 `LeaseFailure`
+    携带该提示，`finish()` 交给 `Scheduler::release_with_retry`；
+    `scheduler/mod.rs` 新增 `UPSTREAM_COOLDOWN_CEILING_SECS`（24 h）与
+    `release_with_retry`，按上游时长停放账号；`api/mod.rs` 对带显式冷却的 429
+    跳过「等 3 s 重试同池」，直接带 `Retry-After` 返回。
+- **验证**：`cargo build`、`cargo clippy --all-targets -- -D warnings`、
+  `cargo fmt --check` 干净；`cargo test --lib` **1094 passed**（新增取消、调度
+  冷却、guard-retry 解析、API 观测等用例）。
+- **状态**：Raccoon = verified；DuMate 仍为 verified（本改动只改错误处理与
+  调度冷却，不动能力面）。
+
+## §131 Raccoon 200109 根因：用真实绑定设备（0.2.86，2026-12-06）
+
+- **症状**：`raccoon-cn::sn-deepseek-v4-1-flash-1017` 经网关返回
+  `account_disabled / 200109「检测到异常调用或非官方客户端访问，账号已临时限制
+  使用，几小时后自动解除」`。
+- **根因（证据）**：只读探 `GET /api/web/auth/v1/user_info` 得到
+  `data.trusted_device.device_id = dev661e0f47fa0c9776434c3a1df18-684d-4618-…`
+  （桌面客户端登录时绑定的真实设备），而网关此前发的是按 uid 派生的
+  `dev94a1643707b5d34f-…`。上游判定「已绑定设备 + 陌生会话」→ 200109。另查
+  客户端 asar：真实身份在 UA 片段 `Raccoon-Platform/Raccoon-Version/Raccoon-Device-ID`
+  与 `x-client-device-id`；先前 UA 用 `AsyncOpenAI/Python 2.8.0` 也不像官方，
+  但主因是设备对不上。
+- **修复**：
+  - `providers/raccoon/credential.rs`：凭据新增 `device_id` / `session_id`；
+    `from_value` 读取；新增 `with_device()`、`effective_device_id()`
+    （优先真实绑定设备，缺失才回退派生），`device_id()` 改为委托它；新增
+    `trusted_device(body)` 解析。
+  - `providers/raccoon/provider.rs`：新增只读 `probe_bound_device()`。
+  - `admin/api/mod.rs` + `cli/mod.rs`：`import-raccoon` / 管理台导入在落库前
+    探一次 `user_info` 取真实绑定设备并写入（失败仅留空，不硬错）。
+  - `admin/account/mod.rs`：`upsert_raccoon_credential` 的 secret/metadata 带上
+    `device_id`/`session_id`。
+  - `tools/raccoon-extract.js`：导出时探 `user_info` 一并写 `device_id`/`session_id`。
+  - `web/app.js`：管理台说明改为「设备 id 用账号真实绑定的那台」。
+  - `docs/PROVIDERS.md` §6.10 设备头段重写 + 实测教训。
+- **测试**：`credential` 新增 3（绑定优先于派生、无绑定回退、trusted_device 解析）；
+  `tests.rs` 新增 `chat_sends_the_bound_device_when_one_is_stored`（断言请求头
+  带 `dev661e0f…` 而非派生值）。`cargo test --lib` **1098 passed**；clippy/fmt 干净。
+- **未决**：账号当前在 200109 封禁窗口内，实机（结果路由器）任何请求仍 429，
+  含真实设备 + 浏览器 UA 都不可放行，需等上游自动解除后才能端到端复验。
+  到那时重跑 `tools/raccoon-extract.js` + `import-raccoon` 重导入（带上真实
+  绑定设备）再验证对话。
+- **待部署**：0.2.86 交叉编译后部署路由器（当前不在局域网，Tailscale 上 homebox
+  22 端口拒绝连接，8787 网关可达；二进制约 12.6 MB）。
+
+## §132 TeleAgent 3.1.1 检测变化 + 本地实测（0.2.86，2026-12-06）
+
+- **版本**：本机从 3.1.0 升到 **3.1.1**（`runtimes.version.json` superAgentCode
+  `3.1.1-dev-3-1-1-20261118111515`；asar 根 `package.json` = 3.1.1）。上游
+  `latest.yml` 仍只给旧的 2.3.1 线（`/superCowork/sapi/downloads/latest.yml`），
+  3.x 走另一条发布。
+- **检测变化（asar 对比）**：产品 Bearer key 轮换
+  `sk-qvp4m6h9g20uM6PgYP7E` → `sk-uvptyXtdMUmf1iuokBw7`；新客户端**不再计算两段
+  HMAC**（`superagent-auth-v1`/`X-SA-Sign-*` 类在 asar 中消失），只用明文
+  `X-Token` + `X-SuperAgent-Timestamp/Nonce/Device-Id/Install-Id` + `X-Route-Target:
+  ops-gateway`。端点未变（`/superCowork/sapi/api/v1/chat/completions`）。
+- **本地实测（tools/teleagent-account.json，真实登录态，exp 2026-12-11）**：
+  - OLD 完整 HMAC + 旧 key → `401 40109 current user is banned`
+  - OLD 完整 HMAC + 新 key → `401 40109`
+  - NEW 无 HMAC + 新 key → `401 40109`
+  - NEW 无 HMAC + 旧 key → `401 40105 疑似攻击请求`（关键：旧 key 必须配 HMAC）
+  - 缺安全头 → `401 40101 missing super agent security headers`
+  - 判定：**请求形状/HMAC 都被接受（到 40109），是账号在上游被封**；不是网关协议错。
+- **代码**：`src/providers/teleagent/region.rs` 产品 key 换新值、`DEFAULT_APP_VERSION`
+  3.1.0→3.1.1、注释记录变化；`tests.rs` 断言同步。保留 HMAC（无害且仍被接受）。
+- **工具**：新增 `tools/teleagent-probe.py`（对比 OLD/NEW 两套头，支持 `--seed`
+  直接读种子；frida 读内存在本机被卡巴拦，改用种子）。
+- **验证**：`cargo test --lib` **1098 passed**；clippy/fmt 干净。
+- **未决 / 阻塞**：
+  - 本机 TeleAgent 账号已被上游 `40109` 封禁，本地无法拿到 200 端到端；需在客户端
+    重新登录一个**新账号**再导种子复验。
+  - Frida 注入被卡巴拦（`frida-helper` 注入 `bcrypt.dll` 失败 + TransportError 超时），
+    所以内存取 token 路径本机不可用；探针走 `--seed`。
+  - 未部署：不在局域网，路由器 SSH(22) 拒绝（Tailscale 上 8787 网关可达）。回到局域网后
+    交叉编译 0.2.86 部署 + 管理台「账号管理 → TeleAgent」重导新账号再复验（无 CLI import 命令）。
+
+## §133 DuMate bearer 自动续期（0.2.87，2026-12-06）
+
+- **问题**：之前 DuMate bearer 约 18 h，过期需手工重导（文档写"一天一换"）。
+- **关键事实（实测）**：真正短期的是 bearer；控制台会话 Cookie（BDUSS/STOKEN/
+  PTOKEN）有效期到 **2028**（`expires 1831013917`），而 `GET
+  https://console.bce.baidu.com/api/dumate/app/token/get` 用 Cookie 随时可换
+  bearer，到期前返回**同一个 token**（mint 幂等，实测两次同 token、两次都 200）。
+  换令牌无轮换、无单链，桌面端与网关可同时持有。→ bearer 可以自动续。
+- **实现**：
+  - `providers/dumate/region.rs`：新增 `TOKEN_MINT_PATH`、`REFRESH_SKEW_SECONDS=1800`。
+  - `providers/dumate/http.rs`：`mint_token(cookie)`（GET，读 `result.token`/
+    `expired_at`）；`console_base` 字段可被测试重定向。
+  - `providers/dumate/credential.rs`：`needs_refresh` 改为只在"到期已知且在 skew
+    内"触发（未知到期不再每请求换）；expiry 测试同步。
+  - `providers/dumate/provider.rs`：新增 `store`（`CredentialStore`）+ 每账号刷新锁；
+    `credential_for()` 临近过期用 cookie 重换 → 相同则直接返回（不空写）→ 否则 CAS
+    持久化；`chat_with_context`/`chat_stream_with_context`/`auth_status_with_context`
+    走它。新增 `with_credentials_store`、测试用 `with_mock`。
+  - `runtime/mod.rs`：DuMate 注册时挂 `AccountCredentialStore`。
+  - 文案：`tools/dumate-extract.js`、`config.example.toml`、`docs/PROVIDERS.md` §6.8、
+    `web/app.js`、`README.md` 由"一天一换"改为"带 cookie 自动续"。
+- **测试**：新增 2（`an_expiring_bearer_is_reminted_and_persisted` 断言 mint 被调、
+  新 bearer 落库、chat 用新 bearer、cookie 转发；`an_expired_bearer_without_cookie_is_refused_not_re_minted`）。
+- **验证**：线上手动确认 mint 幂等 + 两 token 均 200；`cargo test --lib` **1100 passed**；
+  clippy/fmt 干净。
+- **限制**：cookie 本身若被上游注销（改密/踢下线）仍需重导；到期前同一 token 不重复写。
+- **未部署**：不在局域网；回到局域网后部署 0.2.87（含此前 0.2.86 的 raccoon 真实设备、
+  teleagent 3.1.1 key 轮换、DuMate 限流冷却）。
+
+## §134 TeleAgent「旧认证能调、调完就封」实测确认（2026-12-06）
+
+- **用户结论**：TeleAgent 旧的（带签名）认证其实还能正常调用模型，但调用过后就封号；
+  已用新号确认过。本次用本机真实登录态把这个机制钉死。
+- **登录态来源（已打通，无需注入进程）**：3.1.1/3.2.0 把 owner token 存在
+  `%USERPROFILE%\.local\share\TeleAgent\users\<owner>\app-auth\token.json`，
+  `encryptedToken` 是 Electron safeStorage（Windows = OSCrypt `v10`：DPAPI 包住
+  AES-256 key 放在 `Local State.os_crypt.encrypted_key`，载荷 nonce12+AES-GCM+tag16）。
+  `tools/teleagent-probe.js` 用 DPAPI 解 key、再解 v10 得到 `<tenant>:<JWT>`。
+  （Frida 注入取内存被卡巴拦，此磁盘路径可用。）
+- **实测（同一 token 同一时刻，真实账号 2123031986874793984，token 2026-12-06T02:52:56
+  刚签发、exp 2026-12-13）**：
+  | 请求 | 结果 |
+  | --- | --- |
+  | `GET /userCenter`（只读元数据） | **200**（账号、权益可读） |
+  | `GET /model-options?language=zh-CN` | **200**（模型目录可读） |
+  | `POST /chat/completions` + 旧两段 HMAC + 旧/新 key | **401 40109 current user is banned** |
+  | `POST /chat/completions` 仅 3.1.1 明文头（无签名） | **401 40101 missing super agent security headers** |
+- **结论**：
+  1. 聊天端点**必须**带旧的两段 HMAC `X-SuperAgent-Signature`（`superagent-auth-v1`），
+     否则 40101；3.1.1 明文头单独过不了安全头这关。
+  2. 带旧签名后能进业务层，但该账号被判 **40109 banned**——即“旧认证能调用、用到就封”。
+  3. 只读元数据/模型目录对同一 token 仍 200，证明**凭据没死、只是模型调用被封**。
+  4. 短时高频探测会额外触发 `40105 疑似攻击请求`（节流，非封号）。
+- **对网关的含义**：`src/providers/teleagent` 保留的两段 HMAC 是**正确且必需**的
+  （不是可删的冗余）；产品 key 用 3.1.1 的 `sk-uvptyXtd…`。之前 0.2.86 已换 key。
+- **工具**：新增 `tools/teleagent-probe.js`（解 token + OLD/NEW 双打 + 元数据对照），
+  已把实测结论写进文件头。
+- **未决/阻塞**：本机三个账号：旧号 40109 封；新号（2128850847204962304）已登出、
+  无 token.json；账号2（2123202414059581440）登录 Cookie 已失效（换 token 401 4001）。
+  因此“全新账号第一次模型调用就被封”本身未能用本机未封号复现（需你现场登一个全新号）。
+  但“旧认证可认证/可读元数据、一调用就 40109”已在实号上确认。
+- **未部署**：不在局域网；0.2.86/0.2.87 待部署。
+
+## §135 TeleAgent 3.2.0-rc.3 观测头补齐（0.2.88，2026-12-06）
+
+- **拆解 3.2.0-rc.3**：客户端已自动升级（`runtimes/.version.json` superAgentCode
+  `v3.2.0-release-v3-2-0-20261204`；asar `package.json`=3.2.0-rc.3）。前端
+  `dist-electron/main.jsc` 是 V8 字节码（`c606 dec0` 头），无明文协议串；真正发请求的是
+  Go 后端 `runtimes/super-agent-code/bin/TeleAgent.exe`（51 MB，明文）。
+- **Go 后端静态结论**：签名设施**未变**——`superagent-auth-v1`、
+  `X-SA-Nonce/Timestamp/Signature/Sign-Version` 四件套、`X-Token`、
+  `X-App-Version`、`X-OS-Type` 全在；新增 `X-TeleAI-*` 观测头（`Query-ID`、
+  `Run-Unit-ID/Type`、`Root-Session-ID`、`Upstream-Request-ID`、`Client-Type`）与
+  `local-v1`/`SUPER_AGENT_LOCAL_SESSION_KEY` 本地会话签名分支（服务端会话路径不用）。
+  `sk-` 产品 key 不在 Go 后端硬编码（0 命中），由上层下发。
+- **客户端日志实测（3.2.0）**：元数据请求真实头为
+  `x-app-version, x-platform=win32, x-arch=x64, x-os-version, X-OS-Type=Windows,
+  X-Source=desktop, x-runtime-env(空), X-User-Id=<uid>`。
+- **改动**：
+  - `src/providers/teleagent/credential.rs`：新增 `user_id`，从 JWT `userId`/`sub`
+    解析；Debug 输出。
+  - `src/providers/teleagent/http.rs`：`headers()`（所有请求共用）追加
+    `x-platform/x-arch/x-source/x-os-version/x-os-type/x-user-id`；这些**不进签名**
+    （签名只覆盖 method/uri/ts/nonce/appVersion/bodyHash），安全追加。
+  - 测试：新增 header 断言（x-platform/arch/source/os-type/os-version，无 uid 时
+    x-user-id 缺省）与 `the_user_id_is_read_from_the_jwt_claim`。
+- **实测（真实账号，仍 40109 封禁）**：带上全部 3.2.0 观测头打 chat → 仍
+  `401 40109 current user is banned`，**不是新错误**，证明观测头不冲突、不改变判定。
+- **验证**：`cargo test --lib` **1101 passed**；clippy/fmt 干净；0.2.88 构建通过。
+- **未部署**：不在局域网；0.2.86/0.2.87/0.2.88 待部署。
+
+## §136 TeleAgent 真机抓包（Charles，3.2.0-rc.3）：旧 key + HMAC 可用（0.2.88，2026-12-06）
+
+- **抓包**：`C:\Users\N_eK-\Desktop\Untitled.trace`（Charles 5.1，133 个会话，新号
+  `userId=2129439892274642944`，JWT exp 2026-12-13）。
+- **纠正 §134/§135 的错误结论**：官方客户端 chat **用的仍是旧产品 key
+  `sk-qvp4m6h9g20uM6PgYP7E`**（不是 asar 里那个 `sk-uvpty…` 常量），且**仍发两段
+  HMAC**（`X-Superagent-Sign-Version: v1` + `X-Superagent-Signature`）。
+- **实测两发都 200**：`title_generation`（非流式，200）与 `agent_loop`（SSE，200）；
+  整份 trace **0 次 40109 / 0 次 40105 / 0 次 40101**。即新号正常能调。
+- **签名逐字节验证**：用抓包的 body/ts/nonce/install/token 复算 HMAC →
+  `badaa221…a42d5`，与客户端实际发出的 `X-Superagent-Signature` **完全一致**。
+  证明网关的签名实现正确。
+- **抓包暴露的真实头族**（chat）：
+  `User-Agent: super-agent/1.0`、`Authorization: Bearer sk-qvp4m6h9g20uM6PgYP7E`、
+  `X-App-Version: 3.2.0-rc.3`、`X-Device-Os: Windows`、`X-Device-Os-Version`、
+  `X-Route-Target: ops-gateway`、`X-Session-Id`/`X-Message-Id`/`X-Request-Id`、
+  `X-Superagent-Device-Id/Install-Id/Timestamp/Nonce/Signature/Sign-Version`、
+  `X-Teleai-Client-Type=desktop`、`X-Teleai-Query-Id`、`X-Teleai-Root-Session-Id`、
+  `X-Teleai-Run-Unit-Type=agent_loop|title_generation`、`X-Teleai-Upstream-Request-Id`、
+  可选 `X-Superagent-Forward-*`。
+- **改动（0.2.88）**：
+  - `region.rs`：产品 key 改回实测值 `sk-qvp4m6h9g20uM6PgYP7E`。
+  - `http.rs`：UA `super-agent/1.0`；补 `x-device-os`/`x-device-os-version`；
+    signed 集补 `x-session-id`/`x-request-id`/`x-message-id`/`x-teleai-root-session-id`/
+    `x-teleai-query-id`/`x-teleai-upstream-request-id`/`x-teleai-client-type`/
+    `x-teleai-run-unit-type`（均**不进签名**，为请求级关联 id，安全合成）。
+  - `tests.rs`：断言 key 同步回旧值。
+- **结论**：TeleAgent 旧认证（旧 key + 两段 HMAC + 上面头族）在 3.2.0-rc.3 下**实测
+  200 可用**。之前"调完就封"未在此新号复现（两发都 200）；若要抓封禁翻点，需在同一号
+  上持续调用观察。
+- **验证**：`cargo test --lib` **1101 passed**；clippy/fmt 干净。
+
+## §137 部署 0.2.89 到路由器 + 生产数据对齐（2026-12-06）
+
+- **部署**：0.2.85 → 0.2.89（raccoon 真设备、teleagent 3.2.0 观测头/旧 key、
+  DuMate 自动续 + 限流冷却、TeleAgent 模型白名单、`import-teleagent` CLI）。
+  备份 `polygate.0.2.85.bak-20261206-133130` / `polygate.0.2.88.bak`，
+  `config.toml.bak-20261206-133130` / `config.toml.pre-0.2.88`，
+  `polygate.db.bak-20261206-133130`。config 里 raccoon `verification` 改 `verified`。
+- **生产导入**：
+  - `import-raccoon`：真绑定设备已随种子写入；raccoon 账户恢复，`/v1/models`
+    出现 7 个 `sn-*`，`sn-glm-5-3` chat 200（不再 200109）。quota 6159。
+  - `import-dumate`（d5116a 一个号）：带 console_cookie，quota total 15290 /
+    remaining 12132.39；自动续已生效（cookie 到 2028）。另一号 fe74b7 的 mint
+    短时失败无 access_token，未导（后续可重跑工具补）。
+  - `import-teleagent`（新增 CLI）：新号 `2129439892274642944`（JWT exp 12-13）
+    导入为 `teleagent:cn:Em9xR4:LEC8bkTI`，`chat-pro` 200。旧封禁号
+    `ie991oEQ` 仍 restricted（保留未删）。
+- **TeleAgent 模型白名单（0.2.89）**：`model-options` 上游其实会带 `chat-lite` 等
+  目录外内部别名（客户端自己做 daily-memory 归纳用；实测 3 次 chat-lite 均 200，
+  非钓鱼，但不在官方 6 模型选择器、计费口径不明）。按操作者要求，适配器
+  `models::EXPOSED_MODELS` 白名单**只暴露官方 6 个**（chat-pro/flagship/flash +
+  xing4.1-preview/qwen4-max/kimi-k3.1-pro-a），目录与 `extra` 两条路径都过滤；
+  `chat`/`chat_stream` 加 `ensure_exposed` 硬拒，直填 `chat-lite` 返回
+  `model_unavailable` 且**不发出请求**。实测部署后 `/v1/models` 仅剩 3 个 chat-*
+  + 3 个 frontier；`chat-lite` 直填 400。
+- **验证**：`cargo test --lib` **1105 passed**（新增 teleagent 白名单解析 + chat 拒绝
+  测试、CLI 解析测试）；clippy/fmt 干净；`/health` 0.2.89。
+- **清理**：路由器 `/tmp` 种子/二进制已删；本地 `tools/*-seed*.txt` 中 teleagent 与
+  已导入的 dumate 种子已删。
+
+## §138 Comate（百度文心快码）Provider 重做（0.2.90，2026-12-06）
+
+- **动机**：DuMate 的 deepseek 有账号级限流；Comate 的 deepseek-v4.1-flash 走 Comate 自己的
+  每日成本后端，**分开计费不限流**，是第二条独立 deepseek 源。旧 Comate provider 当年因
+  "autowork 无 tools"被移除；新版（1.108.2 / 扩展 4.13.5）模型层已换成带 tool 的 agent 协议。
+- **抓包（Charles）+ curl 复刻，全部公网可达，无需百度内网**（此前误判需内网，已纠正）：
+  - 目录 `GET /api/v2/api/models/available`（18 模型，`modelId` 即 `modelKey`）
+  - 握手 `POST .../autowork/v2/conversation` → `data.id`；`POST .../v2/task` → `data.taskId`
+  - 对话 `POST .../v2/execute`（SSE，`content.type=ANSWER` 的 `delta`/`reasoningDelta`）
+  - 鉴权仅 license：头 `login-name`/`Uuap-login-name` = license + `X-Source: COMATE`
+  - 坑：直接拿抓包的 taskId execute 会 `403「无法操作其它账户创建的会话」`；必须先用本
+    license 建自己的 conversation+task。
+- **新增代码** `src/providers/comate/{mod,region,credential,models,quota,convert,events,http,provider,tests}.rs`：
+  - credential：license + 可选 device（缺省按 license 稳定派生 32-hex）+ username；
+  - models：解析 `data[]`，`supportImage`→vision，`maxContextWindow`(千 token)×1000；
+  - events：SSE 解码 + `ANSWER.delta`/`reasoningDelta`→StreamEvent，`EXCEPTION`(403等)→分类；
+  - http：目录/建会话/建任务/execute 流；业务错误 `{"status"/"code"}` 分类；
+  - convert：把下游 messages 压成 `query`+`contexts`+`systemReminder`（agent 形态）；
+  - provider：`tools=false`（上游服务端驱动工具，不收 OpenAI tools），quota 恒 unknown。
+- **接线**：`ProviderKind::Comate`（as_str/from_db_str/display_name）、`providers/mod` 导出、
+  `runtime` 注册分支、admin `POST /admin/api/auth/comate/session`、`upsert_comate_credential`、
+  CLI `import-comate`、Web 侧栏「Comate」、`config.example.toml` 块、README/PROVIDERS §6.11。
+- **实测（本机端到端，真 license 真 upstream）**：
+  - `import-comate` 成功 → `comate:cn:3be840e7-…`；
+  - `/v1/models` 拉到 18 个模型（deepseek/glm/kimi/minimax/ernie）；
+  - 非流式 deepseek 200，返回真实中文回答 + `reasoning_content`；
+  - SSE 逐帧 `1,2,3` + `[DONE]`。
+- **验证**：`cargo test --lib` **1125 passed**（新增 comate 单测+集成、CLI 解析）；clippy/fmt 干净。
+- **状态**：`experimental`（协议双源对齐 + 真实端到端已过；取消/错误恢复未逐项测）。
+- **未做**：工具转发（上游不接收 OpenAI tools）；额度（上游不公开，保持 unknown）。
+
+## §139 Comate provider 移除（2026-12-06，按操作者决定）
+
+- **决定**：`deepseek` 纯速度/限流角度，Comate 无法提供 client-side `tool_calls`——它的
+  `agentTools`/`toolUseResults` 是客户端内置工具（read_file/grep/run_command），由服务端
+  agent loop 驱动，不接受外部 OpenAI `tools[]`、不回标准 `tool_calls`。操作者要的是
+  「deepseek + toolcall」，Comate 帮不上，故移除。
+- **已回退**：删除 `src/providers/comate/`；`ProviderKind::Comate`（config）；`providers/mod`
+  声明导出；`runtime` 注册分支；admin `POST /admin/api/auth/comate/session` +
+  `upsert_comate_credential` + `import_comate_session`；CLI `import-comate` 及测试；Web 侧栏
+  「Comate」；`config.example.toml` 块；`docs/PROVIDERS.md §6.11`；`README` 表格行。
+  版本由 0.2.90 回退 0.2.89（comate 是唯一 0.2.90 改动）。
+- **保留**：`docs/PROVIDERS.md` 里既有的「Comate 已被移除（2026-12-05，autowork 无 tools）」
+  历史说明；`src/admin/alerts.rs` 里 `comate-cn` 相关测试串（历史遗留，与本特性无关）。
+- **验证**：`cargo test --lib` **1105 passed**；clippy/fmt 干净。
+- **备注**：抓包/复刻的 Comate 公网协议事实（`/api/generate` FIM、`autowork/v2/{conversation,
+  task,execute}` SSE agent、license 鉴权、会话归属 403）已记在本节，供未来参考。
+
+## §140 别名扩充上游（2026-12-06，线上 0.2.89 热改配置）
+
+- **目的**：给现有 6 个别名补上游目标，提高限流/故障时的换源余量；只做 `model_routes` 数据，
+  不改代码、不发版。
+- **方式**：路由器上 `/etc/init.d/polygate stop` → `start`（确认 WAL 已正常 checkpoint；
+  proc 启动约 12 s，先跑全 provider 发现再监听 8787）。随后从 LAN 直连
+  `http://10.0.0.1:8787` 走 admin API：`POST /admin/api/login`（Origin 同 Host 过校验）→
+  `POST /admin/api/model-routes` 逐条插入。**未**换库、**未**动 WAL 文件。
+- **新增 21 条**（21 added / 0 skipped / 0 failed）：
+  - `deepseek-v4.1.new-mix` +8：dumate-cn deepseek-v4-pro w5、loomy-cn DeepSeek-V4.1-Flash w3、
+    trae-cn DeepSeek-V4-Pro w4、lingxi-cn ydy-deepseek-v4-pro w3、qwenwork-cn deepseek-v4-pro w4、
+    workbuddy-cn deepseek-v4-pro w1、workbuddy-intl deepseek-v4.1-flash w1、officeace-cn
+    deepseek-v4-pro w5；
+  - `glm5.3_mix` +3：dumate-cn glm-53 w3、lingxi-cn ydy-glm-5.3 w2、trae-cn glm-5.3 w3；
+  - `glm5.3_flash_mix` +3：dumate-cn glm-53-flash w3、lingxi-cn ydy-glm-5.3-flash w2、
+    trae-cn glm-5.3-flash w3；
+  - `kimik3.1pro-mix` +2：officeace-cn kimi-k3.1-pro w4、workbuddy-intl kimi-k3.1-pro w1；
+  - `minimax-m4-mix` +3：dumate-cn minimax-m4 w1、lingxi-cn ydy-minimax-m4 w1、
+    workbuddy-cn minimax-m4 w1；
+  - `chinesebestmodels` +2：officeace-cn openpangu-2.0-flash w1、openpangu-2.0-pro w1。
+- **插入前校验**：候选 18 对 provider::model 均存在于实时目录（`/v1/models`），跳过
+  router/test/harmony/a3/arkts/mock 变体；`create_target` 正常校验别名、provider 启用、
+  重复目标。
+- **结果核对**：`GET /admin/api/model-routes` 别名目标数——deepseek-v4.1.new-mix 21、
+  glm5.3_mix 13、glm5.3_flash_mix 11、kimik3.1pro-mix 10、minimax-m4-mix 8、
+  chinesebestmodels 4；`/v1/models` 213 条含全部 6 别名。
+- **冒烟**：非流式 `deepseek-v4.1.new-mix`、`glm5.3_mix` 各一次 → HTTP 200，返回真实
+  `reasoning_content`/`content`。
+- **副作用处理**：中途一次手动前台试跑（无 env）误生成 `/etc/polygate/master.key`
+  fallback；服务实际用 env `POLYGATE_MASTER_KEY`，已删除该误生成文件，凭据未受影响
+  （启动日志与 `SecretBox::from_env_or_file` 均证实 env 优先）。
+- **同日回退（按操作者）**：撤销 `deepseek-v4.1.new-mix` 的 8 条新增（dumate/loomy/trae/lingxi/
+  qwenwork/workbuddy-cn/workbuddy-intl/officeace），经 `DELETE /admin/api/model-routes/{id}`
+  逐条删除（8/8），该别名回到 13 个目标；其余 5 个别名（glm5.3_mix 13、glm5.3_flash_mix 11、
+  kimik3.1pro-mix 10、minimax-m4-mix 8、chinesebestmodels 4）保持。回退后
+  `deepseek-v4.1.new-mix` 冒烟 HTTP 200。
+
+## §141 新增别名 `qwen4-max-mix`（2026-12-06，线上配置）
+
+- **目的**：为 Qwen4-Max 建立混合别名，覆盖 3 个可用上游（admin API 直插，未改代码）。
+- **目标**：`trae-cn::qwen4-max` w5（1M，verified）、`qoder-cn::qmodel_latest` w4（Qwen4-Max，
+  1M，verified）、`dumate-cn::qwen4-max` w3（983k，experimental）。
+- **未挂**：`teleagent-cn::qwen4-max`——账号当前上游 40109 banned，避免死目标拖慢换源。
+- **核对**：`/v1/models` 可见 `qwen4-max-mix`（3 targets，tools/streaming=true）；非流式冒烟
+  HTTP 200 返回真实 `content`/`reasoning_content`。
+- **能力声明**：route 未写 `vision`，别名按设计显示 vision=false（网关不按模型名猜视觉）；
+  若需要走图像，需先做一次真实图片验证再把对应目标标 `{"vision":true}`。
+
+## §142 qoder-intl 目录发现失败排查与修复（2026-12-06，线上配置）
+
+- **现象**：启动与每次目录刷新都报 `model discovery failed provider=qoder-intl
+  UpstreamServer "Qoder model list contained no usable model"`，`/v1/models` 里 intl 模型全部消失
+  （`qoder-intl::cmodel` 等直接请求 404 model_unavailable）。
+- **根因**（证据）：
+  - `src/api/catalog.rs:149-156`：目录探测每个 provider 只取一个账号，按 `account.id` 升序取第一个；
+    qoder-intl 两个号 `08ee152e`(Lily Grid) < `f247bb6e`(Nekz Eiro)，永远先探 Lily Grid。
+  - Lily Grid 配额：`isQuotaExceeded=true`、`total 0 / remaining 0` → 上游模型列表返回全禁用
+    （`enable=false`），`parse_models`（`src/providers/qoder/gateway.rs:266-305`）过滤后为空 →
+    整个 provider 目录判失败。
+  - Nekz Eiro：`total 1100 / remaining 1100`，本应可用，但从未被用于发现。
+- **修复（配置层）**：`PATCH /admin/api/accounts/08ee152e… {enabled:false}` 停用零额度号 →
+  `POST /admin/api/models/refresh` → qoder-intl 发现 **19 个模型**（总目录 256）。
+- **验证**：`/v1/models` 列出 `qoder-intl` 19 条（auto/cmodel/dfmodel/dmodel/gfmodel/gmodel…）；
+  `qoder-intl::cmodel` 非流式 HTTP 200 返回真实内容。
+- **遗留**：目录探测只试单账号、无失败换号（`catalog.rs:149`）；多号 provider 若首个号不可用会
+  整体缺目录。后续可改为按顺序最多试 N 个号。Lily Grid 充值后可重新启用。deepseek 别名里的
+  `qoder-intl::dfmodel` 目标在目录恢复后已可直接解析。
+
+## §143 DuMate 限流按模型冷却接线修复（2026-12-06，0.2.90）
+
+- **问题**：`RouteLease::set_model()`（`src/session_service/router.rs:518`）定义后**全仓库零调用**，
+  `finish()` 的 `model_hint()` 恒为 None → `release_with_retry(..., model=None)` → DuMate 429 的
+  `Guard-Retry-After-Ms` 一律落账号级 `cooldown_until`。实测：glm-53 打 429 后，
+  deepseek/glm-5/kimi/qwen4-max 全部 503「no available dumate-cn account ... cooling down」，
+  两个号同时躺 ~15 分钟。按模型冷却的调度器代码成了死代码。
+- **上游事实**（实测）：DuMate 限流是**模型维度**——glm-53 冷却期间 deepseek/glm-5/kimi/
+  qwen4-max 均正常 200；429 消息为「用户级限流 / user_rate_limit_exceeded」并带
+  `Guard-Retry-After-Ms`。另有账号级 429（两者都存在）。
+  `minimax-m4` 单词调用即 400「required headers invalid: bad request」，是模型自身要求，
+  非限流，重试无用。
+- **修复**（`src/api/mod.rs` 派发循环）：仅当 `target.provider.kind == Dumate` 时
+  `route.set_model(target.upstream_id)`；CodeArts 等仅有通用 `Retry-After`、语义不明者保留
+  账号级冷却。新增单测 `a_model_hint_parks_only_that_model`（同模型被 park、他模型可选）。
+- **验证**：`cargo test --lib` **1106 passed**；clippy/fmt 干净；交叉编译 aarch64-musl 部署
+  路由器 `polygate 0.2.90`，health 200。线上判别实验：glm-53 连打 10 次全 429 后，
+  `dumate-cn::deepseek-v4-pro` / `kimi-k3` / `qwen4-max` / `glm-5` 立即 HTTP 200，
+  `glm-53` 仍 429 → 模型级冷却生效。
+- **补强（0.2.91）**：0.2.90 只把冷却记到模型维度，选号仍走 `scheduler.select`（model=None），
+  粘性绑定/pin 也不看模型 park。0.2.91 打通：`open_affine/open_excluding` 增加 `model` 参数 →
+  `select_account` → `scheduler.select_for`；pin/binding 若落在该模型已 park 的号上会丢弃/重绑；
+  新增 `Scheduler::model_cooling_for` 与路由层测试 `a_pin_parked_for_one_model_is_rebound`。
+  `cargo test --lib` 1107 passed，部署 `polygate 0.2.91`。
+- **线上复测（0.2.91）**：glm-53 / deepseek-v4-pro / kimi-k3 各自被上游 429 后均返回**本地 503**
+  （`cooling down for this model`，不再打上游）；`glm-5`、`qwen4-max` 同时刻 HTTP 200。
+  另测：glm-5 秒发连打 20 次全 200（本地无次数阈值）；glm-53 单打即 429 且 `retry-after: 24177`
+  （≈6.7h，上游按模型的用户级限流窗口）。
+
+## §144 Comate CLI (`@comate/comatecli@2.0.0`) 实测评估（2026-12-06）
+
+- **文档**：`cloud.baidu.com/doc/COMATE/s/0mrcv8nsa`（CLI 快速入门，更新 2026-07-09）。
+  Node ≥ 20.10，`npm i -g @comate/comatecli`，命令 `comatecli`。
+- **可脚本化面**：`run -q ... -d task-json|delta-stream`、`list-model`、`status`、
+  `mode/model`，以及 **`serve [--port] [--host] [-l license] [--gateway-url]`** —— 本机 HTTP+SSE API。
+- **serve 对外接口**（从 `dist/zulu/index.js` 反查并实测）：
+  - `POST /api/v1/conversations/init`（新会话）、`POST /api/v1/conversations/:id/messages`（续问，
+    SSE），`GET/POST /:id/history`、`POST /:id/cancel`、`POST /:id/tool-results`；
+  - 请求体 `{query, cwd, model, mode, license|ptoken}`；鉴权由 `serve -l/-t/--username` 显式开启
+    （`applyServeAuthEnv` 会清空并重建 `ZULU_SERVE_*`，不给 flag 则 403）。
+- **实测（真 license=llilybug）**：
+  - `serve --port 18900 -l <license>` → `/health` 200；
+  - `model:"deepseek-v4-pro"` 一轮 `say ok` → `TEXT:"ok"` + `task_done completed`；
+  - 工具 query → SSE 事件：`REASON` / `TOOL call_… name=run_command state=executing` 到
+    `executed`（`detail.output:"hello\r\n"`）/ `TEXT`。**工具由 Comate 自己的 runtime 执行，
+    事件是 `TOOL` 元素，不是 OpenAI `tool_calls`；模型名必须命中 Comate 清单（网关别名直接
+    `zulu.service.model.unavailable`）**。
+- **结论**：CLI/serve 是同一套 Comate agent 协议，接入它等于放弃 client-side tools 与网关模型名，
+  PolyGate 这边不采纳（与 §139 移除 Comate provider 的结论一致）。若将来要「Comate 当 agent 执行器」，
+  可以再议（它有自己的命令审批与工作区语义）。
+- **逆向落盘**：`docs/COMATE_CLI_REVERSED.md`（包结构、平台/地址、两条鉴权、推理三步握手、
+  `execute` 请求体实测样例、SSE `content.type` 全集与 `detail` 字段、CLI serve 路由表、
+  `HTTP_HOST` 整体改向、`skillInfos/sysInfo` 全量上报的副作用）。抓包用本地 mock + `HTTP_HOST`。
+- **文档修订**：`docs/PROVIDERS.md §6.8` 限流描述由「账号级风控」修正为「按模型」
+  （2026-12-06 复测：glm-53 429 期间其他模型 200、单发即 429 且 retry-after≈6.7h、
+  秒发 20 次不触发），并补「端点与 Comate 不同」一段（DuMate=公有云标准 OpenAI 真
+  tool_calls；Comate=内网 oneapi/autowork 服务端 TOOL 事件；仅共用积分账）。
+
+## §145 DuMate `gpt-*` 模型头门与内网转发（2026-12-06）
+
+- **现象**：`dumate-cn::gpt-6-sol` 等 6 个 gpt 条目经网关 400「required headers invalid」，
+  deepseek/glm/kimi 同账号同体却 200。
+- **A/B（直连 `dumate-svc`，真 bearer）**：账号头/UA/device-随意值 全部 400；改为
+  「桌面端真实 `device_id`（`…/qianfan_desk_xdg/data/sts/device_id.json`）+ 固定
+  `x-dumate-prd-source: personal`」→ 400 消失。
+- **随后行为**：服务端转发 `http://tp.sdns.baidu.com/v1/chat/completions`（内网明文），
+  返回 503 `model_not_found / "No available channel for model gpt-6-sol under group
+  OpenAI (distributor)"`。即当前服务端就没有该模型通道；`tp.sdns` 本机不可解析。
+- **定位**：`desktop_native.node` 有 `deriveDeviceID`；客户端无内置 IP/hosts；
+  头可仿（设备号+prd-source），通道不可造。
+- **影响**：不做代码改动。若日后通道出现，可在 DuMate 适配器按模型附加这两个头
+  （仅 gpt-* 需要），但仍受内网可达性约束。记录于 `docs/PROVIDERS.md §6.8.1`。
+
+## §146 把 gpt 所需的两个头接进 DuMate 适配器（2026-12-06）
+
+- **事实**：`DumateHttp::headers()` 一直发 `x-dumate-prd-source: personal`，
+  但 `x-dumate-device-id` 只在凭据里**已有** device_id 时才发；种子提取工具此前不导
+  device_id，于是 `gpt-*` 模型必然 400。
+- **改动**：
+  - `tools/dumate-extract.js`：新增 `readDeviceId(root)`，读
+    `qianfan_desk_xdg/data/sts/device_id.json` 的 `device_id`，写入种子的
+    `device_id=` 行（日志里打码显示）。
+  - `src/providers/dumate/http.rs`：新增两条单测锁住「恒发 prd-source、
+    有 device_id 则发、无则不伪造」。
+  - `credential.rs` 文档注释改为「gpt-* 必需」。
+- **线上**：用新种子 `POST /admin/api/auth/dumate/session` 重导两个账号
+  （HTTP 200，凭据 revision 5 / 2，各 56 个模型）。
+- **验证**：`cargo test --lib` **1109 passed**；clippy/fmt 干净。线上复测
+  `dumate-cn::gpt-6-sol` 不再是 400，而是穿过头门后 502
+  `tp.sdns.baidu.com ... No available channel for model gpt-6-sol`（通道缺失，
+  属上游现状）；`dumate-cn::deepseek-v4-pro` 行为不变。
+
+## §147 设备头对 DuMate 限流的影响（2026-12-06 压测）
+
+- **准入**：裸请求（无 device-id/account-id/prd-source）现在**对所有模型**都 400
+  `required headers invalid`（此前只有 gpt-* 需要）；三头齐备即放行。
+- **限流**：带三头时 `doubao-seed-2-1-lite` ×40、`glm-5` ×80 全部 200，未触发冷却；
+  设备号改为随机伪造（格式合法）同样放行，但 `deepseek-v4-pro` 仍 429。
+- **结论**：两个头是准入校验，不是限流桶维度；限流按账号+模型+上游用量，
+  换头不解除冷却。适配器恒发三头即可（0.2.91 已在发 prd-source；device-id 由种子带入）。
+  记录于 `docs/PROVIDERS.md §6.8.2`。
+- **§147 补：deepseek 冷却剩余（2026-12-06 18:35 CST）**：直连上游两个号均 429，
+  `Guard-Retry-After-Ms` 分别为 19,561,946 / 19,534,885 ms ≈ **5.43 小时**，解限约
+  次日 00:00–00:01（北京时间）。同窗口（两号相差 27 s，按账号各自计）。
+  `deepseek-v41-flash` 未在冷却（200）；网关侧 `admin/api/accounts` 不暴露
+  `cooling_until` 字段（`source_edit` 见 `src/admin/api/mod.rs:527` 存在于别处返回结构）。
+- **§147 再补（flash 限流桶，2026-12-06）**：`deepseek-v41-flash` 429 头 ≈ 1,378,654 ms
+  ≈ 23 分钟；`deepseek-v4-pro` ≈ 5.4 小时，两者窗口独立。**两个 DuMate 号对 flash 的 429
+  头只差 3.7 s**，证明该层限流按「用户/IP + 模型」计、两号共享同一桶（换号无效）。
+  三头仅为准入，不带更宽松配额。详见 `docs/PROVIDERS.md §6.8.3`。
+
+## §148 DuMate 强制三头（device_id 变必填），0.2.92（2026-12-06）
+
+- **背景**：上游现在对**所有模型**都要求 `x-dumate-device-id` / `x-dumate-account-id` /
+  `x-dumate-prd-source`，缺任一头即 400（§6.8.2）。此前 device_id 只在凭据自带时才发，
+  缺则整号每次请求必然 400。
+- **改动**：
+  - `DumateCredential::from_credential` / `from_seed`：`device_id` 为空即 `AuthInvalid`，
+    错误文案指向 `tools/dumate-extract.js`（读 `qianfan_desk_xdg/data/sts/device_id.json`）。
+  - 新增测试 `a_seed_without_device_id_is_rejected` / `a_credential_without_device_id_is_rejected`；
+    更新三处 expiring 夹具补 `device_id`。
+  - `tools/dumate-extract.js` 已导出 device_id（§146），`import-dumate` / 管理台导入自动带入。
+- **验证**：`cargo test --lib` **1111 passed**；clippy/fmt 干净；交叉编译部署
+  `polygate 0.2.92`，health 200；线上 `dumate-cn::kimi-k3` 200；用缺 device 的种子打
+  `POST /admin/api/auth/dumate/session` → 401 `DuMate seed has no device_id= line`。
+- **§148 增补（0.2.93）**：矩阵实测表明「必须三头」是**按模型**（doubao/minimax 裸请求 400；
+  glm-5/qwen4-max 裸请求 200）。为避免别名请求落到需头模型时 400，`account_id` 也改为必填：
+  `from_credential` / `from_seed` 缺 `account_id` 或 `device_id` 均 `AuthInvalid`；新增
+  `a_seed_without_account_id_is_rejected`。`cargo test --lib` **1112 passed**，部署
+  `polygate 0.2.93`。线上验证：`dumate-cn::glm-5` 200；缺 account_id 的种子 → 401
+  `seed has no account_id`；缺 device_id → 401 `seed has no device_id`。
+- **QwenWork 掉登录诊断（2026-12-06）**：access 过期 12-06 16:10、refresh 过期 11-29 17:10；
+  `POST https://qwenwork.cn/oauth2/token`（refresh grant）→ `400 invalid_grant`。属 OAuth
+  链自然到期（refresh ~25 天），非网关故障；需重登录客户端后 `import-qwenwork` 重导。
+  记录于 `docs/PROVIDERS.md §6.7.1`。
+
+## §149 Raccoon 200109 对策：账号节流 + token 重试预算（0.2.94，2026-12-06）
+
+- **证据**：日志显示单次客户端调用被放大为 20+ 次上游调用（每次 36–41 万 input tokens，
+  20 秒内 5 次），随后 200109；四种头组合直连均 200109 → 判的是节奏+账号，不是头。
+- **改动**：
+  - `SchedulerConfig` 新增 `min_account_interval_ms` / `account_interval_ms`（按 provider id）；
+    `LimitPolicy` 新增 `min_interval`，`AccountLimiter` 在同账号两次 start 间强制间隔
+    （`paced` 锁，占位等待受 `queue_timeout` 约束）；`SessionBindingService`
+    新增 `with_provider_intervals`，runtime 从配置接线；`pacing_for` 回退到
+    `policy.min_interval`。
+  - `providers::estimated_input_tokens()`（4 字节/token，含 tools/工具结果）；
+    `api::dispatch` 计算 `input_budget = 2 ×`，已花费超预算即不再重试换源。
+  - 测试：`input_estimate_grows_with_context_and_tools`、
+    `a_min_interval_paces_two_starts_on_the_same_account`。
+- **验证**：`cargo test --lib` **1114 passed**；clippy/fmt 干净；`config.example.toml`
+  增 `[scheduler]` 两项与新键示例。部署 0.2.94（待确认）。
+- **线上启用方式**：路由器 `config.toml` 的 `[scheduler]` 加
+  `[scheduler.account_interval_ms]` / `raccoon-cn = 1500`，重启服务生效。
+- **部署 0.2.94 + 启用节流**：路由器 `polygate 0.2.94` health 200；`/etc/polygate/config.toml`
+  备份后追加 `[scheduler.account_interval_ms]` / `raccoon-cn = 1500`，重启生效。
+  Raccoon 账号仍 `restricted`（200109 封窗口未过），节流在解封后自动生效。
+
+## §150 TRAE「卡」根因：同会话非 CodeArts 也被串行化（0.2.95，2026-12-06）
+
+- **现象**：TRAE 单发 4.1 s；4 个并发同 session 请求耗时 4.2/8.4/16.4/20.5 s（按 4 s 严格
+  线性叠加），换 4 个不同 session 则全部 ~4.2 s 并行。
+- **根因**（`src/session_service/service.rs` `policy_for`）：非 `Codearts` 分支只清
+  `max_starts/window`，**没把 `serialize_session` 置 false**，继承了运行时传入的
+  `LimitPolicy::codearts()` 的 `serialize_session: true`——于是 TRAE 等所有非 CodeArts
+  provider 都在同一 client session 上串行排队（每次 4 s 档）。
+- **修复**：串行改为「按 kind 白名单」：`serialize_kinds` 默认仅 `Codearts`（唯一复用上游
+  session id 的类型），新增 `with_serialize_kinds` 供测试钉住替身；`policy_for` 用
+  `serialize_session: self.serialize_kinds.contains(&kind)`。
+- **测试**：`concurrent_requests_for_one_session_are_serialized` 改为钉 Qoder；
+  新增 `same_session_requests_run_in_parallel_without_codearts`。
+  `cargo test --lib` **1115 passed**；clippy/fmt 干净。部署 0.2.95。
+
+## §151 Dumate 思考映射 + realmodel 透出（0.2.96，2026-12-06）
+
+- **实测**：Dumate 忽略裸 `reasoning_effort`（max/none 的 reasoning_tokens 不变）；
+  `thinking:{type:disabled}` + `enable_thinking:false` 才真关；顺带证实
+  `X-Dumate-Gw-Realmodel` 存在（glm-5 → deepseek-v4.1-flash-low-latency-1017）。
+- **改动**：
+  - `dumate/convert.rs`：`apply_thinking()`（off 类 5 种拼写→disabled 对；其它→
+    enable_thinking:true + reasoning_effort:"high"；无请求不写字段），4 条单测。
+  - `dumate/http.rs::chat_json_with_real_model()` 读响应头；`ChatResponse.real_model`
+    新字段；`LogContext.real_model` + 迁移 `0011_request_logs_realmodel.sql`；
+    `GET /admin/api/logs` 输出 `real_model`。
+- **验证**：`cargo test --lib` **1119 passed**；clippy/fmt 干净。部署 0.2.96。
+- **§151 线上验证（0.2.96）**：`dumate-cn::glm-5` 带 `reasoning_effort:"none"` →
+  `reasoning_content` 长度 0；不带 → 31（思考确实被关掉）。`GET /admin/api/logs`
+  的 dumate 行已带 `real_model: deepseek-v4.1-flash-low-latency-1017`
+  （暴露名 `glm-5`，上游实际路由到 deepseek flash —— 也解释了 glm-5 为何 0.28 s）。
+
+## §152 Lingxi/QwenWork/JoyCode 思考透传（0.2.97，2026-12-06）
+
+- **改动**：三家 `convert.rs` 增加 `apply_thinking()`（与 DuMate/WorkBuddy 同一语义：
+  off 类→disabled 对、档位→reasoning_effort+enable_thinking:true、未表态不发），
+  各 3 条单测。客户端默认「高」现在能真正传下去；上游不认时会自行忽略（QwenWork
+  Anthropic 方言实测服务端固定开）。
+- **验证**：`cargo test --lib` **1128 passed**；clippy/fmt 干净。部署 0.2.97。
+- **§152 修正（0.2.98）**：线上实测 Lingxi `none` → 400「该模型始终思考，不支持关闭思考；
+  请使用 low、high 或 max」→ off 类改为**不发字段**（0.2.97 发 disabled 会误伤）；
+  `high` → 200（reasoning 359 字符）证明档位透传有效。QwenWork `none`→0 / `high`→92 字符，
+  透传有效。JoyCode 额度耗尽未能验证（503）。测试 1129 全绿，部署 0.2.98。
+- **§152 线上终验（0.2.98）**：
+  - Lingxi：`none` → 200（不再 400，字段被省略、走上游默认）；`low` → 思考 0 字符 /
+    输出 73 tokens；`max` → 思考 1036 字符 / 286 tokens。**档位真实生效**。
+  - 注意：中文 body 经 PowerShell→Git Bash 会编码损坏（`invalid unicode code point`），
+    实测必须用 `--data-binary @file` 由 Node 写 UTF-8。
+  - QwenWork：`none`→0 / `high`→92 字符（有效）；JoyCode 额度耗尽未验证。
+
+## §153 Comate Ask 模式伪 tool_calls 实测通过（2026-12-07）
+
+- **关键修正**：`v2/execute` 必须带 `isUserQuery: true`（+ `contexts: []`、
+  `needCompression: false`、`toolUseResults: []`），否则报文里的 query 会被服务端
+  当作「工具结果续跑」而拒绝或忽略（此前误判为「Ask 不能纯文本」）。
+- **实测**（真 license，3 连测）：Ask（agentId=8）+ lingxi 式 manifest →
+  ANSWER 纯文本 ` ```json {"tool_calls":[{"name":"get_weather","arguments":{...}}]} ``` `，
+  无 `FUNCTION_CALL` 帧；无 manifest 时模型自调内置 `web_search`；Agent（1）始终
+  优先内置工具。流式 delta 分片正常。
+- **结论**：lingxi_web2api 的提示词伪造可在 Comate Ask 模式落地；适配器需注入
+  manifest、回解析 tool_calls、并把意外出现的 `FUNCTION_CALL` 内置工具帧当失败重试。
+  探针保留在 `.scratch/comate-ask-probe2.cjs`（AGENT/MANIFEST/SHOW_DELTA 可调）。
+
+## §154 Comate provider 回归：Ask 模式 + 伪 tool_calls（0.2.99，2026-12-07）
+
+- **动机**：§153 实测证明 Ask（agentId=8）+ manifest 能稳定输出文本 tool_calls。
+  与 DuMate 共存，补第二条 deepseek 源（Comate 的 deepseek 走自有计费后端）。
+- **新增** `src/providers/comate/{mod,region,credential,models,http,events,convert,tools,provider,tests}.rs`：
+  - Ask-only（agentId=8）；execute 带 `isUserQuery/contexts/needCompression/toolUseResults`；
+  - `tools.rs`：manifest 构造、括号配对 JSON 提取 + `[Called tool(s):]` 兜底、
+    `ToolCallStreamFilter` 遮盖、strip 清理；
+  - `events.rs`：ANSWER/Reasoning/TOKEN_USAGE/EXCEPTION/FUNCTION_CALL 分类；
+  - 内置工具帧（run_command/list_dir/web_search）→ 整轮 `UpstreamServer` 失败，
+    可由别名换源；流式同样在帧到达时立即失败。
+- **接线**：`ProviderKind::Comate`（config as_str/from_db_str/default 名/verification）、
+  `providers/mod` 导出、runtime 注册、admin `POST /admin/api/auth/comate/session` +
+  `upsert_comate_credential`、CLI `import-comate`、`config.example.toml` 块、
+  `docs/PROVIDERS.md §6.12`。
+- **测试**：comate 32 条（目录形状/401、三步握手与 execute 字段、工具投影、
+  内置工具失败、流式工具投射不泄漏原文、Called-tool 兜底、manifest 注入）。
+  全量 `cargo test --lib` **1162 passed**；clippy `-D warnings`、fmt 干净。
+
+## §155 Comate 线上部署与冒烟（0.2.100，2026-12-07）
+
+- **部署**：0.2.99 → 0.2.100（目录接口修正：`POST /api/v2/api/models/available`，
+  body 带 `username/type/rootRepo/submodules/zuluVersion/source/ideType`；
+  成功体 `{"status":"OK","data":{"reason":"PASS","models":[…]}}`，GET 会回
+  `{"status":"INTERNAL_SERVER_ERROR"}`）。`enabled:false` 条目跳过。
+- **线上配置**：路由器 `config.toml` 增加 `[[providers]] kind="comate"`（备份后追加）。
+- **导入**：`import-comate --seed-file`（带 env `POLYGATE_MASTER_KEY`，否则会误生成
+  `/etc/polygate/master.key`——本次未发生，文件确认不存在）→
+  `Comate llilybug (comate:cn:0a255dd523682df8)`，18 模型；刷新后目录 253 个、comate 18。
+- **冒烟（经网关，真 license）**：
+  - 纯文本：`comate-cn::deepseek-v4.1-flash_…` → 200「pong」。
+  - 工具（v4-pro）：`get_weather` → 200 `finish_reason=tool_calls`，
+    `arguments={"city":"Beijing"}`。
+  - 工具（v4.1-flash，非搜索场景）：`read_file` → 200 `tool_calls`。
+  - 搜索语义问题（weather）：flash 选了内置 `web_search` → 网关按设计 502
+    `picked its built-in tool`（可触发别名换源）。
+- **结论**：Ask + 伪 tool_calls 线上可用；搜索类问题在 Comate 上会倾向内置搜索，
+  属于模型行为，网关不伪造调用。
+- **§155 补：Comate toolcall 压测（deepseek only）**：顺序 14/16、并发 4 → 23/24、
+  并发 6 → 38/40（95%），不与内置工具重名时 8/8；无上游限流；p50 1.3–2.5 s。
+  失败全部是工具名撞 Comate 内置工具（`write_file`/`list_dir` 等，内置帧 input 为空 `{}`，
+  不可按名透传）；manifest 加禁止条款实测 1/4 才遵守。结论：pro 打工具更稳，flash 需避开
+  重名工具。详见 `docs/PROVIDERS.md §6.12.1`。
+
+## §156 Comate 工具名双向别名修复（0.2.101，2026-12-07）
+
+- **实测结论**：v4.1-flash 对内置工具名有强先验——原名 `write_file` 4/6 成功，
+  改为 `workspace_doc_save` 8/8，opaque 4/4，含子串 `ext_write_file` 3/4。
+  负向禁词无用（此前 1/4）。Prefill 不可行（单 query 字符串，无 messages 数组）。
+- **实现**：`tools.rs` 新增 `ToolAliases`（plan/restore/rewrite/wire_name）：
+  五个已知内置名映射到语义安全名，其它含触发词的名字退化为 `op_N`；manifest 与渲染
+  文本统一改写；响应 `tool_calls` 映射回原名。流式与非流式都生效。
+- **测试**：comate 38 条（新增 5 别名单测 + 1 集成：上游 query 含别名、下游回原名）。
+  全量 `cargo test --lib` **1168 passed**；clippy/fmt 干净。部署 0.2.101。
+- **§156 补（0.2.102）**：线上复测 `write_file`（flash）——改名后网关 8/10（未改名对照
+  4/6≈5/10），直连同构 prompt 14/14。剩余失败是模型随机性，与名字无关。为此给**非流式**
+  增加一次同模型重试（内置工具帧 ≠ 参数丢失，重试可救）：`is_built_in_tool_error`
+  命中即重开一轮 conversation+task；流式仍走别名换源。新增重试单测（首帧内置→第二轮文本）。
+  全量 `cargo test --lib` 1169 passed，部署 0.2.102。
+- **§156 再补（0.2.103）**：流式重试——`chat_stream` 提交前用 `prefetch_first_payload`
+  预读首帧（8s 预算）：内置工具帧→重开一轮（attempt<2）；payload/异常/EOF 提交。
+  预读字节回放进 `SseDecoder`，客户端无感。新增单测 `a_built_in_pick_is_retried_once_in_streaming_too`。
+  全量 1170 passed，部署 0.2.103。
+
+- **§157 Raccoon 思考档位透传（0.2.105，2026-12-07）**：`src/providers/raccoon/convert.rs`
+  新增 `apply_thinking`，把调用方 `reasoning_effort` 原样透传给上游 `reasoning_effort`
+  （`off`/`minimal`/`low`/`medium`/`high`/`max`/`xhigh`）；`off` 类拼写（off/none/disabled/
+  false/0）归一成 `off`；`enable_thinking:false`→`off`、`true`→`high`；未表态则不发字段。
+  实测（真 token 直连 xiaohuanxiong.com，同一 prompt）：off=0 reasoning chars；
+  各档 minimal..xhigh 均 200（reasoning 263–758 tokens）；不带字段=上游默认（402/340）。
+  新增 4 条单测（tier 原样/off 归一/enable 映射/静默省略）。
+  验证：全量 `cargo test --lib` 1174 passed；`cargo clippy --all-targets -D warnings` 无警告；
+  `cargo fmt --check` 通过。文档同步 `docs/PROVIDERS.md §6.10.5`。
+
+## §158 别名声明 context_window + 派发窗口校验（0.2.106，2026-12-08）
+
+- **问题**：客户端（Qoder）对 `deepseek-v4.1.new-mix` 显示 400k 窗口，但实际
+  一次请求塞进 80 万 token（admin logs 实测 `in=828787`），被 18 万窗口的
+  `qoder-intl::dfmodel` 中途截断 → “输出一半停了”。两个根因：
+  1. `alias_model_json` 只输出 targets/capabilities，**不输出 `context_window`**，
+     客户端读不到窗口，用它自己的默认值；
+  2. 派发不做窗口校验，历史超了目标的声明窗口也照发。
+- **实现**：
+  - `api::catalog::ModelCatalog::model_limits(provider, upstream)` 返回某上游模型
+    （discovery 拿到的）`(context_window, max_output)`。
+  - `model_service::alias_model_json` 新增 `catalog` 参数，别名条目输出
+    `context_window`（各可用目标**最大**窗，让客户端保留最宽目标能吃的历史）、
+    `max_output`（各目标**最小**上限，保证任何目标都能装下请求的输出）；每个
+    target 也带自己的 `context_window`/`max_output`。全无声明则输出 `null`
+    （未知，不编造）。
+  - `api::dispatch` 加窗口守卫：`estimated_input > target 声明窗口` 的目标在
+    别名派发时跳过并 `tracing::warn`；若**所有**目标都装不下则保留原列表照发
+    （声明窗口可能偏保守，给上游一次机会，客户端拿到真实错误而非静默截断）。
+  - `/v1/models` 原生条目补 `max_output`。
+- **测试**：新增 4 条（别名取最大窗/最小输出、无声明输出 null、窗口不足跳目标、
+  全不足仍尝试）；全量 `cargo test --lib` **1178 passed**；clippy/fmt 干净。
+- **实测上下文下降**：客户端压缩后 `in` 从 828k 降到 ~52k（见 admin logs
+  02:50→02:56），确认压缩在客户端侧、PolyGate 只做原样转发 + 现在的窗口守卫。
+
+## §159 DuMate 签到漏签根因修复（0.2.107，2026-12-08）
+
+- **现象**：两个 DuMate 号 12-07 的 `checkin_runs`：一个 `succeeded`，另一个
+  `unknown|transport|"DuMate connection failed"`，此后整日不再重试；12-08 靠手动
+  触发才补上。检查 `checkin_runs` 表确认（ec931d68/2026-12-07=unknown）。
+- **根因 1（执行器）**：`dumate.rs` 的领取流程先 GET `loginBonusInfo` 再 POST。
+  前者是**只读预读**，失败时它把错误直接 `Err` 抛出，服务层 `classify_error`
+  对 `Transport/Timeout/UpstreamServer` 一律记 `Unknown`，而 `Unknown` 是终态、
+  自动循环永不重试 → 00:05 一次连接抖动把整天签掉。
+- **修复 1**：预读失败改为 `CheckinOutcome::Failed{category}`（未领取，确定失败）；
+  `blames_account()` 的 auth 错误仍走 `Err` 以触发账号标记。
+- **根因 2（重试策略）**：`CheckinErrorCategory::is_auto_retryable` 只放行
+  `RateLimit`，`Transport/Upstream/Timeout` 即使行是 `Failed` 也不重试。
+- **修复 2**：`Failed` 行的可重试类别扩为 `RateLimit|Transport|Upstream|Timeout`；
+  `Unknown`（写后失联）仍永不盲目重试。前提是各执行器遵守"未生效才报 Failed、
+  不确定报 Unknown"，daumate/officeace/loomy 均已如此。
+- **测试**：新增 2 条（预读失败=Failed 且类别 Transport；Failed 行在预算内被自动
+  重试、预算耗尽后跳过）；全量 `cargo test --lib` **1180 passed**；clippy/fmt 干净。
+- **Raccoon 说明**：`41f7fdac` 被 200109 风控标记（`auth_status=restricted`、
+  `remaining=6152` 分仍在），是上游"几小时后自动解除"，需重新登录导 token；
+  与签到无关（Raccoon 无 claim 端点，签到只是只读账本检查）。
+
+## §160 按 (账号, 模型) 自动隔离（0.2.108，2026-12-08）
+
+- **动机**：`glm5.4_mix` 里 `dumate-cn::glm-54` 权重 8 但账号无该模型权限，历史 0 次
+  成功、每次新会话都先撞一次 502/400 再回落。`ModelUnavailable` 只跳下一个 target、
+  **不记忆**，所以每个新会话都重试。用户不想手动开关 target。
+- **实现**：`Scheduler::quarantine_model(account_id, model)` 把单个 (账号,模型) 对
+  停放 `scheduler.model_quarantine_secs`（默认 3600，`0` 关闭，上限 7 天），复用既有
+  `model_cooldown` 映射；`select_for`/`open_affine`/会话 rebind 已在读该映射，因此
+  命中即跳过、不冷却整号。`api::dispatch` 的 `fail_route` 在 `ModelUnavailable` 时
+  调 `router.quarantine_model(account, target.upstream_id)`。账号健康不动（凭据没问题）。
+- **可观测**：`RuntimeSnapshot.model_quarantine` + `/admin/api/scheduler` 每号输出
+  `model_quarantine:[{model,until}]`。
+- **测试**：新增 3 条（隔离只停该模型、0 窗口禁用、snapshot 可见）。全量
+  `cargo test --lib` **1183 passed**；clippy/fmt 干净。
+- **配置**：`[scheduler] model_quarantine_secs = 3600`（config.example.toml 已注释说明）。
+
+## §161 `/v1/models` 广告面可收窄到别名（0.2.109，2026-12-08）
+
+- **动机**：用户希望 `/v1/models` 只给混合别名（`deepseek-v4.1.new-mix`、
+  `glm5.3_mix`、`kimik3.1pro-mix` 等），但 `provider::model` 仍要能调。
+- **实测现状**：线上 `/v1/models` 共 286 行 = 8 个别名 + 278 行原生，原生只对应
+  216 个不同 id（62 行是重复行）：`glm-5.3` 出现 7 次、`kimi-k3.1-pro` 6 次、
+  `glm-5.4` 5 次。撞名的 27 个 id 裸名一律 400（"provided by several providers"），
+  客户端下拉框选到这些名字就是错的。
+- **实现**：新增 `[server] model_list = "all" | "aliases"`（`ModelListScope`，
+  另接受 `alias_only`；env `POLYGATE_MODEL_LIST`）。只在 `list_models` 里提前返回；
+  `resolve_native` 完全未改，裸名与 `provider::model` 解析不变。`aliases` 模式下若
+  一个别名都没有，回退到原生列表，避免空 picker。
+- **测试**：新增 5 条（只列别名但仍可 `provider::model` 调用、回显仍是原生 id、
+  空别名回退、scope 解析、配置/环境变量读取）。全量 `cargo test --lib` **1188 passed**；
+  clippy/fmt 干净。
+- **文档**：`docs/API.md` 模型列表表、`docs/ROUTING.md` §1 广告面/解析面分离、
+  `README.md` 配置速查、`config.example.toml` 注释。
+- **上线**：0.2.109 已部署，`/etc/polygate/config.toml` 写入 `model_list = "aliases"`
+  （备份 `config.toml.bak-*`）。实测 `/v1/models` 由 286 行降到 **8 行**（仅别名）；
+  `glm5.3_mix` 200、`trae-cn::glm-5.3` 200、`workbuddy-cn::glm-5.3` 200、
+  `qoder-intl::kmodel_latest` 200、裸 `GLM-5.3-Flash` 200，撞名裸 `glm-5.3` 仍 400。
+
+## §162 DuMate `gpt-*` 通道恢复确认（2026-12-08，仅文档）
+
+- 用户实测 `dumate-cn::gpt-6-astra` 200 且 lm.ikale.io 判 100% GPT。复核：
+  `X-Dumate-Gw-Realmodel` 头在 `request_logs.real_model` 落值（6 个 id 全部命中），
+  旧 §6.8.1「No available channel」结论已失效。
+- 实测能力：非流式 200、流式 200、`tools` 200（参数可解析）、视觉 200
+  （256×256 四象限图四色全对）、四个 gpt id 自我认同均为 ChatGPT。
+  稳定性 6 连测 5×200 + 1×502 `backend error`（同轮重试即 200），约 1/6 失败率。
+- `workbuddy-intl` 的 10 个 gpt 条目全部 404 `11158 not allowed for personal_free_user`，
+  不可用，不要挂别名。
+- 无代码改动。文档：`docs/PROVIDERS.md` §6.8.1 加时效提示、新增 §6.8.9。
+- 建议不建 gpt 别名：唯一 provider，别名无法提供故障转移，只会掩盖 429。
+
+## §163 凭据到期告警把 DuMate 误判为不可续期（0.2.110，2026-12-08）
+
+- **现象**：管理台警告「DuMate …登录凭据将在 5 小时后过期」「…17 小时后过期」，
+  两条账号 `auth_status=valid`。用户问是否没有长效 token。
+- **实测**：用存库的 `console_cookie` 调 `GET console.bce.baidu.com/api/dumate/app/token/get`，
+  两号均 200，返回 token 与库里完全一致，`expired_at` 分别是 2026-12-09T01:09:37Z /
+  2026-12-08T12:45:03Z。`credentials.updated_at`：5daa… 为 2026-12-08T01:09:37Z
+  （与 token 到期分秒对齐）、ee93… 为 2026-12-07T13:35:28Z——`credential_for()` 已按
+  `REFRESH_SKEW_SECONDS=1800` 自动重铸并 CAS 写回。长效凭据是 console cookie，非缺失。
+- **根因**：`admin::alerts::has_refresh_material` 只认 `refresh_token`/`refreshToken`，
+  DuMate 的续期材料叫 `console_cookie`，被判 `renewable=false`，绕过
+  `renewable && auth_status.is_dispatchable()` 的静默分支。
+- **修复**：`has_refresh_material` 增加 `console_cookie`/`dumate_cookie`/`dumateCookie`。
+  refresh_token 语义不变；空串仍不算。
+- **测试**：新增 4 条（cookie 算续期材料、可续期 + 未过期两条件同时成立、
+  `/admin/api/alerts` 端到端：带 cookie 的 DuMate 号不再报 token_expiring、
+  无 cookie 的号仍然报且 `renewable=false`）。全量 `cargo test --lib` **1192 passed**；
+  clippy/fmt 干净。
+- **未改**：请求侧刷新逻辑（`needs_refresh`/`credential_for`）未动；未改任何 route 数据。
+
+## §164 QwenWork 浏览器授权并入网关（0.2.111，2026-12-09）
+
+- **动机**：用户不想在电脑上装 QwenWork 客户端；先前只能靠 `auth-v2.dat` 解密导入。
+- **实测**（live 2026-12-09，`https://qwenwork.cn`）：
+  - `GET /.well-known/openid-configuration` → `authorization_endpoint=/oauth2/auth`、
+    `token_endpoint=/auth/oauth/token`；`client_id=qwenwork-desktop-app` 是公开客户端
+    （`token_endpoint_auth_methods_supported` 含 `none`）。
+  - redirect 白名单**只认** `http://127.0.0.1:<任意端口>/oauth/callback`：
+    换 host（`localhost`）/换路径/非回环一律 `invalid_request`；`state` <8 字符判 `invalid_state`。
+- **实现**：`src/providers/qwenwork/login.rs`（`QwenworkAuthClient::begin` 生成 PKCE+state，
+  `code_from_callback` 解析回帖，`exchange` 换票，先 `/auth/oauth/token` 再回退
+  `/oauth2/token`）；`src/admin/auth/qwenwork.rs`（flow 生命周期，复用 `auth_flows` 单槽，
+  `state` 绑定、CAS 收尾）；`AdminState.qwenwork_auth/qwenwork_flow_locks`；
+  路由 `/admin/api/auth/qwenwork/{start,,/complete,/cancel}`；面板 `web/app.js`
+  把 qwenwork 改成 `browserAuth + pasteCallback`，手动粘贴令牌降为 `<details>` 备用按钮。
+- **测试**：login 模块 6 条 + flow 1 条（`admin::auth::qwenwork`）+ 端到端 2 条
+  （`qwenwork_paste_callback_exchanges_the_code_and_stores_the_pair` 真换票/落库/不泄漏；
+  `qwenwork_flow_rejects_a_non_cn_region`）。全量 `cargo test --lib` **1201 passed**；
+  clippy `-D warnings` 干净、fmt 通过。
+- **文档**：`docs/QWENWORK_MIGRATION.md` §6。
+- **移除**：不再需要 `tools/qwenwork-login.js`（外部 Node 登录器未落地，已放弃）。
+
+## §165 TRAE 设备标识改为可选（0.2.112，2026-12-09）
+
+- **动机**：用户嫌 TRAE 登录还要手填 machineId/deviceId 太麻烦，希望"点了就登"。
+- **实测**（live 2026-12-09）：不带 machine_id/device_id 的 `www.trae.cn/authorization?...`
+  返回 **200 + 正常 React 登录页**（`/authorization` SPA 正常渲染），不拒绝；那两个值
+  只在推理链路的 `X-Machine-Id`/`X-Device-Id` 头里出现，而 `http.rs` 的头构造对空值
+  已 `continue`（不发）。故 authorize 页不需要它们。
+- **改动**：`admin::auth::trae::start_trae_flow` 放开必填——两字段改可选，填了仍须
+  opaque（`is_token_safe`/`is_opaque`）；`providers::trae::auth::start` 同步放开；
+  `build_login_url` 空值时不拼 `machine_id=`/`device_id=`/`x_*_id=`（不再发空参）；
+  面板 `needsDeviceIds` 改 `<details>` 折叠、标注"可选"。
+- **后续（操作者要求，同日改向 Coding2API）**：留空时**为本次登录随机生成一对 hex32**
+  （`new_machine_identity`，对齐 `Coding2API callback.py:31`），随凭据保存；填了则用
+  所给值。`login_trace_id` 改为参考的 `(machine_id+device_id)[-16:]`。
+  `AGENTS.md §2` 新增「设备标识例外（仅 TRAE）」条，明确此例外不扩展到其他 Provider。
+  `docs/TRAE_MIGRATION.md` 同步。测试改为"留空生成 hex32 / 填了须 opaque / 空值 start
+  自动填"。全量 `cargo test --lib` **1203 passed**；clippy/fmt 干净。已部署 0.2.113。
+
+## §166 JoyCode 浏览器授权移植（0.2.114，2026-12-09）
+
+- **动机**：用户不想为登录装 1G 的 JoyCode 客户端；只有一个京东号。
+- **证据**（反编译 `JoyCode/resources/app.asar` 2026-12-09）：客户端登录本机起 HTTP
+  服务，JD SSO 回跳到 `http://127.0.0.1:<authPort>/?pt_key=…&authKey=…&tenant=…&loginType=…`；
+  **`pt_key` 在 query string**，故可从地址栏复制回贴，不需要在本机接收。
+- **原实现的硬伤**：旧 `login.rs` 只 `TcpListener::bind` 拿端口就 drop，**没有 accept 循环**，
+  `/success` 无人应答；且监听在网关（路由器）本机 127.0.0.1，浏览器回调打不到。
+- **实现**：重写 `src/providers/joycode/login.rs` 为「拼 authorize URL + 解析回贴」——
+  `begin`/`begin_with_random_port` 生成 48-hex `authKey` 与随机端口，`code_from_callback`
+  解析 `pt_key`/`tenant`/`loginType` 并校验 `authKey`；新增 `src/admin/auth/joycode.rs`
+  flow 生命周期（复用 `auth_flows` 单槽），完成时先 `list_models` 探活再落库；路由
+  `/admin/api/auth/joycode/{start,,/complete,/cancel}`（旧的 start 返回 login_url 改为 FlowView）；
+  `AdminState.joycode_login_state` 换成 `joycode_flow_locks`；`providers/joycode/mod.rs`
+  导出改为新 API。面板 joycode 改 `browserAuth + pasteCallback`，pt_key 导入降为 `<details>` 备用。
+- **测试**：login 模块 5 条 + flow 1 条 + 端到端 1 条（真探活 mock 目录、落库、不泄漏 pt_key；
+  authKey 不符时在探活前拒绝）。全量 `cargo test --lib` **1210 passed**；clippy/fmt 干净。已部署 0.2.114。
+- **已知事实**：现有 `joycode-cn` 账号额度 10000/10000 已用光，登录移植不改变额度，
+  要等月度刷新。
+
+## §167 Raccoon 浏览器授权移植（0.2.115，2026-12-09）
+
+- **动机**：不想为登录装客户端；小浣熊回调是自定义深链 `office-raccoon://auth/callback?code=…`。
+- **证据**（反编译 `C:\Program Files\@raccoonoffice-desktop\resources\app.asar` 2026-12-09）：
+  - authorize：`https://xiaohuanxiong.com/authorize?login_source=desktop&appname=办公小浣熊客户端`（实测 200，title「客户端授权」）。
+  - 回调：`office-raccoon://auth/callback?code=<一次性 code>`；只能回贴。
+  - 换票：`POST https://xiaohuanxiong.com/api/web/auth/v1/login_with_authorization_code {authorization_code}` → `{code:0,data:{access_token,refresh_token}}`；坏 code 回 `200035`（实测 400）。
+  - 返回的 `access_token` 就是现有 provider 吃的会话 JWT。
+- **实现**：`src/providers/raccoon/login.rs`（authorize_url / code_from_callback / exchange）；
+  `src/admin/auth/raccoon.rs` flow（完成时先 `list_models` 探活、`user_info` 学绑定设备、
+  再 `upsert_raccoon_credential`）；`AdminState.raccoon_flow_locks/raccoon_auth_base`；
+  路由 `/admin/api/auth/raccoon/{start,,/complete,/cancel}`；面板改 `browserAuth+pasteCallback`，
+  token 粘贴降为 `<details>` 备用。
+- **测试**：login 5 条 + flow 1 条 + 端到端 1 条（真换票、探活、学设备 `device_id=dev-1`、落库、
+  不泄漏 token；错 scheme 深链在换票前拒绝）。全量 `cargo test --lib` **1217 passed**；
+  clippy/fmt 干净。已部署 0.2.115。
+- **Loomy 不做**：Loomy 的浏览器 OAuth 返回 `credentialType:"website_cookie"`（网站 Cookie 会话），
+  与现有 provider 的 Bearer `session` 认证不是同一条链，硬移植要改认证方式、可能打坏现有账号，
+  暂维持"导 session"。证据：`Loomy/resources/app/electron/browser-login-service.js`。
+
+## §168 Loomy cookie→session 验证 + 浏览器授权（0.2.116，2026-12-09）
+
+- **先验证**（操作者要求）：Loomy 浏览器登录能否换出模型 session。反编译
+  `Loomy/resources/app/{electron/auth-handlers.js,src/application/browser-login-service.js,
+  src/adapters/{auth/workspace-client.js,models/core-fetch.js}}`：
+  - `client.request('model-session')` → `POST https://loomy.xunfei.cn/api/workspace/auth/model-session`
+    （带 website cookie）→ `{data:{session}}`，该 session 即模型网关 Bearer。
+  - 实测：无 cookie → `401 UNAUTHENTICATED`；现有账号 session 直接打
+    `loomyad.xunfei.cn/api/v1/models` 200（**需同时发 `Authorization: Bearer` + `token`**，
+    只发 Bearer 报 `100002 缺少 token`）。→ **cookie 能换 session，链路成立。**
+- **实现**：`src/providers/loomy/login.rs`（三跳）：`desktop/requests`→authorizeUrl；
+      回贴 `loomy-desktop://auth/callback?code&state&request_id`（state+request_id 绑定）；
+      `desktop/token`（收 Set-Cookie）→ `model-session`（带 cookie）拿 session。
+      `src/admin/auth/loomy.rs` flow（完成时 list_models 探活、落 `persist_loomy_session`,
+      expires=now+14d）；`AdminState.loomy_flow_locks/loomy_auth_base`；路由
+      `/admin/api/auth/loomy/{start,,/complete,/cancel}`；面板改 browserAuth+pasteCallback，
+      session 导入降为备用。
+- **测试**：login 4 条 + 端到端 1 条（mock 三跳：desktop/requests、desktop/token 返回 Set-Cookie、
+  model-session 校验 cookie 后返回 session；直接调用 `login::exchange` 断言
+  code→cookie→`lm-session-secret`）。全量 `cargo test --lib` **1222 passed**；clippy/fmt 干净。已部署 0.2.116。
+- **小浣熊 1.3.0 更新（同日探测）**：pending 安装包 `商汤小浣熊-1.3.0-x64.exe`（NSIS）解包出的
+  `resources/app.asar` SHA256 = 已装 1.11.1 的 asar（`22fb80d6…`），**代码零改动**，仅版本号
+  1.11.1→1.3.0 重写。无需安装、无需改代码。
+
+## §169 Lingxi 网页授权：扫码 + 短信（0.2.117，2026-12-09）
+
+- **动机**：用户要求灵犀支持网页端登录（扫码 + 手机验证码），对比客户端。
+- **对比结论**（反编译 web bundle `nodeAccess-*.js` + 客户端 `lingxi-agent-access.exe` 字符串）：
+  网页与客户端**同一套登录**（客户端 worker 里同样有 `cardSso*`/`agentRefreshToken`），
+  令牌都是 `v2_agent_` access/refresh 对；差别只在存储（web=localStorage，客户端=内存/SQLCipher）。
+- **实测端点**（live 2026-12-09，均 200）：
+  - 扫码：`POST /ai/llm/agent/user/cardSsoCreateQrCode {platform:web,agent_code:lingxiclaw}`
+    → `{uuid,qr_code_url,qr_code_base64,expire,poll_interval_ms}`（**无需登录**）；
+    `POST /ai/llm/agent/user/cardSsoStatus {uuid}` → state∈{-3,-1,0,1,2}，state===2 时
+    `data.login` 带 access/refresh/expires（正是模型网关的链）。
+  - 短信：`POST /agentSendSmsCode {phone}`；`POST /agentSmsLogin {phone,sms_code,platform:web,
+    agent_code:lingxiclaw,device_uid:default}` → `data.{access_token,refresh_token,...,user}`。
+  - `agent_code` 实测应为 `lingxiclaw`（bundle 常量 Pe）。
+- **实现**：`src/providers/lingxi/login.rs`（create_qr/poll_qr/send_sms_code/sms_login）；
+  `src/admin/auth/lingxi.rs`（qr flow kind=lingxi-qr，status 轮询顺手推进；sms flow
+  kind=lingxi-sms，start 发码/complete 校验）；两者共用 store_lingxi_outcome（先
+  list_models 探活再 upsert；无模型通道的链被拒）。`AdminState.lingxi_flow_locks/lingxi_auth_base`；
+  路由 `/admin/api/auth/lingxi/{qr/start,{id},sms/start,{id}/complete,{id}/cancel}`；
+  面板 lingxi 改双入口（扫码/短信 tab + 种子折叠备用）。`region` 模块改 pub。
+- **测试**：login 5 条 + 全量 **1227 passed**；clippy/fmt 干净。已部署 0.2.117。
+- **已知约束**：短信登录的链历史上可能无模型通道（`credential.rs` 顶部记录），故落库前必探活，
+  无通道会被拒；扫码走 `cardSso`（客户端同款）有通道，是推荐路径。
+
+## §170 Raccoon 稳定性对齐 workbuddy2api-hub v2.7.3（0.2.118，2026-12-16）
+
+- **动机**：用户指出 `niyouqianma/workbuddy2api-hub` v2.7.3 的小浣熊更稳，要求"能移植的都移植"。
+  对比两端源码后按影响排序移植了五项，另修一个线上事故。
+- **线上事故（本次根因）**：线上唯一 `raccoon-cn` 账号 `auth_status=restricted`，
+  `last_error` 为 `200109`「检测到异常调用或非官方客户端访问…几小时后自动解除」，
+  最后成功请求 12-10 04:25，此后 5 次 403 无流量。旧实现把 `200108/200109`
+  映射为 `AccountDisabled→Restricted`（`is_dispatchable()=false`），**永不自动恢复**。
+- **移植清单**：
+  1. **客户端身份（`region.rs`/`http.rs`）**：所有请求带
+     `x-client-name:@raccoon/office-desktop`、`x-client-platform:desktop-windows-x64`、
+     `x-client-version:v1.1.0`、`x-client-channel:official` 与 Chromium
+     `RaccoonDesktop/1.1.0 … Electron/33.2.0` UA（此前是 `AsyncOpenAI/Python 2.8.0`、
+     `platform:web`、版本 `156.0.0.0`）。UA/版本可经 `raccoon.user_agent` /
+     `raccoon.client_version` 覆盖。参考：hub v2.7.3 #122/#111。
+  2. **续期链（`credential.rs`/`http.rs`/`provider.rs`）**：凭据结构加
+     `refresh_token/refresh_expires_at/session_capped` 与 `is_expired/needs_refresh/can_refresh/to_json`；
+     `RaccoonProvider` 加 `store + refresh_locks + refresh_owner`，`credential_for(_with)`
+     单飞续期（内存锁 + CAS + 跨进程 lease，镜像 Lingxi）；6h 提前窗口；续期后 <5min
+     记 `session_capped`；uid 不一致拒写。`http.refresh`/`confirm_iam`/`heartbeat`/
+     `claim_desktop_grant` 新增；`visit` 遇 `200901` 自动 `/iam/confirm` 重试一次。
+  3. **风险码 → 长冷却（`events.rs`）**：`200108/200109` 改 `RateLimited` +
+     `risk_backoff=4h`（`retry_after`），不再写 Restricted；`wrap_status`/流内错误/200-JSON
+     错误都带 `retry_after`；`RATE_LIMIT_MARKERS` 扩 `limiter_request_error`/
+     `request exceed max time`、加 `serviceAvailable:false` 与 `14018`/`credits exhausted`。
+  4. **周期健康扫描（`runtime/mod.rs`）**：`spawn_account_recheck` 每 10 分钟扫
+     raccoon 账号——`Restricted` 超 6h 重探、`Expired/RefreshRequired` 每次重探
+     （经 `auth_status_with_context` 顺带续期）；对可调度会话发一次
+     `devices_current_heartbeat`。`needs_recheck()` 定义冷却门槛。
+  5. **请求整形（`convert.rs`/`models.rs`）**：`build_body_with(floor)` 把调用方
+     `max_tokens<2048` 抬到 2048（`MIN_OUTPUT_TOKENS`），大值原样；带思考提示时剥
+     `temperature`；目录解析 `params.context_window`/`params.max_tokens`（此前恒 unknown，
+     别名窗口校验形同虚设）。
+  6. **签到（`checkin/raccoon.rs`）**：新增 `claim_enabled` 模式（`with_claim`），
+     缺今日 `daily_grant` 时调 `POST /api/web/desktop/v1/login/points/grant`，`granted:true`
+     记 Succeeded；默认仍只读对账。`runtime` 接 `checkin.claim_enabled`（默认关）。
+  7. **导入持久化（`admin/account`/`admin/auth/raccoon`/`admin/api`/`cli`）**：
+     浏览器授权完成时把 refresh 一起存；`RaccoonSessionRequest` 接受
+     `refresh_token/expires_at`；`upsert_raccoon_credential` 用 `credential.to_json()`
+     存全部字段，metadata 加 `refresh_expires_at/session_capped/renewable`。
+- **未移植**：桌面 `auth.json` 自动扫描（CLI 只读导入已有，自动轮询不做）；生图/改图
+  （不属稳定性）；Go/uTLS 指纹（未测量，UA 已按官方客户端对齐）。
+- **测试**：raccoon 方向新增/改写 8 条（身份头、风险码长冷却、续期持久化、IAM 到顶拒续、
+  无 refresh 浏览器 JWT 可用、convert 下限与温度剥离、目录窗口、claim 模式）；
+  全量 **1233 passed**；clippy `-D warnings` 与 `cargo fmt --check` 干净。
+- **已知待办**：线上账号仍处 6h 冷却窗口（部署后由周期扫描自动重探恢复）；真实续期/心跳
+  待线上账号恢复后再实测；未部署前不得声称 LiveVerified 续期。
+
+## §171 `/v1/responses` 接受 Qoder agent SDK 的完整请求信封（0.2.119，2026-12-16）
+
+- **现象**：Qoder CN 每次 turn 被网关 400，错误
+  `invalid request body: ... include: unknown field 'include', expected one of model, input, …`，
+  `provider=standard-openai-responses-2`。说明请求在 `/v1/responses` 反序列化阶段就被拒。
+- **根因**：Qoder CN agent SDK（`@qoder-ai/qoder-cn-agent-sdk` 0.6.9，
+  `dist/_worker/qoder-worker-runtime.obf.mjs` 的 `UBn`）对 `custom-tool`/`openai-responses`
+  通道固定发送 `include:["reasoning.encrypted_content"]`、`reasoning:{effort,summary}`、
+  `prompt_cache_key`（= session id）、`service_tier`、`text.format`，历史回放里还有 `type:"reasoning"`
+  输入项（带 `summary`/`encrypted_content`）。而 `ResponsesRequest` 是 `deny_unknown_fields`，
+  首轮就被 `include` 打死，后面每个字段会依次 400。
+- **改动**（`src/api/responses.rs`）：
+  - 新增可接受字段：`include`（忽略，网关无会话侧状态可加密）、`reasoning{effort,summary}`、
+    `prompt_cache_key`（作 `session_hint`，用于粘性）、`service_tier`（忽略）、
+    `text{format{type,name,schema,strict}}`。
+  - `reasoning.effort` 归一化为 `enable_thinking`（`none`→false，其余→true）与
+    `reasoning_effort` 透传，交给各 adapter 自行映射档位（DuMate 等已处理）。
+  - 新增 `"reasoning"` 输入项：把 `summary`/`content` 的 `summary_text`/`reasoning_text`
+    拼成 `ContentBlock::Reasoning` 回放给上游；`encrypted_content` 不透明丢弃。连续 reasoning
+    项合并进同一 assistant 消息。
+  - `text.format.type != "text"` 显式 400（`json_schema` 不支持），其余字段先接收再在
+    `validate` 报明确错误，避免 "unknown field" 噪声。
+  - 工具定义 `strict` 由「直接 400」改为接受并忽略：`parameters` 原样透传，严格性是
+    上游的事；Qoder SDK 的工具定义固定带它（`zZc`），不接收的话下一轮就撞。
+  - 模块文档同步说明。
+- **测试**（`src/api/wire_tests.rs`）：新增 `responses_accepts_qoder_agent_sdk_envelope`
+  （完整信封 + reasoning 回放 + 工具 + SSE，断言 200 且以 `response.completed` 收尾）、
+  `responses_rejects_non_text_output_format`（`json_schema` → 400 invalid_request_error）。
+  全量 **1235 passed**；clippy `-D warnings`、`cargo fmt --check` 干净。
+- **验证边界**：本地 Mock 验证信封可被接受并正确转换；真实 Qoder→网关端到端未在本机重跑
+  （需 Qoder 会话指向本网关头），部署后以 Qoder 实际 turn 是否仍 400 为准。
+
+## §172 DuMate 账号被单个模型的 403 误判过期（0.2.120，2026-12-17）
+
+- **现象**：两个 dumate 账号 12-17 08:18Z 在 0.6 秒内先后被记为
+  `auth_status=expired`、`last_error=DuMate model_access_denied (HTTP 403): 无权访问`，
+  此后无流量。用户感知为"dumate 过期很快"。
+- **实测排除**（不打印任何密钥）：
+  - 两枚 seed 里的旧票 → `/models` 401 `Incorrect API Key`（真死）；
+  - 用 seed 里的 console cookie 现场换票 → 200，新票 `/models` 200、
+    `chat/completions` 200；连续换票三次返回同一张票（**不轮换、新票不顶旧票**）；
+  - 配额：12850/13350、28810/29330（余额正常，非欠费）。
+  - 结论：**票没有"过得更快"**，`~18h` 的说法也偏保守（实测新票有效期 ~24h）。
+- **根因**：`src/providers/dumate/error.rs` 把 **任意 403** 归成 `AuthExpired`。实测
+  `deepseek-v41-flash` / `glm-53` / `glm-53-flash` / `glm-54` / `minimax-m4` 对这两个账号
+  恒回 `403 model_access_denied`（套餐不含该模型），而 `dm-auto-model/text.L0` /
+  `model-text` / `glm-5` / `kimi-k31` / `qwen4-max` 200。别名
+  `deepseek-v4.1.new-mix` 等恰好把无权限的模型排在前面，一次请求就把**整个账号**判死。
+  叠加第二个问题：`spawn_account_recheck` 只扫 Raccoon，dumate 被标 Expired 后
+  **永远不会自愈**（探活本身带 `credential_for` 换票，本可以救回来）。
+- **修复**：
+  1. `error.rs`：`401 → AuthExpired`（唯一证明票死的状态）；`403 → ModelUnavailable`
+     （模型级闸门，`blames_account()=false`，路由层会 `quarantine_model` 只隔离该
+     (账号,模型) 对，默认 1h，账号其余模型照常服务）。
+  2. `runtime/mod.rs`：周期扫描（10 分钟）由"只扫 Raccoon"扩为
+     `sweep_covers = Raccoon | Dumate`；`needs_recheck` 对 `Expired` 每次重探，
+     探活经 `auth_status_with_context → credential_for` 顺带换票，账号自动复活。
+     Raccoon 专属的设备心跳加了 `key.kind == Raccoon` 守卫，不会 spray 到 dumate。
+- **测试**：dumate `error.rs` 新增 2 条（403 两级归类、`blames_account` 为假）；
+  `runtime/tests.rs` 新增 2 条（sweep 覆盖范围、Expired 必重探而 Valid 不打扰）。
+  全量 **1239 passed**；clippy `-D warnings`、`cargo fmt --check` 干净。
+- **未做**：没有改线上两个账号的历史 `auth_status`（部署后由首轮扫描在 ~2 分钟内
+  自动纠正）；没有删任何别名里的无权限模型（它们现在只会被单对隔离，不再连坐账号）。
+
+## §173 TRAE 3.4.x 登录/刷新升级（0.2.121，2026-12-21）
+
+- **触发**：用户贴出新版授权 URL（`client_id=ono9krqynydwx5`、`plugin_version=2.3.119685`、
+  `code_challenge`/`S256`、`x_app_version=3.4.38`、`doubao_passport=1&loginScope=toc&channel_name=common`），
+  指出 TRAE 登录升级。反查本机 Trae CN 3.4.38（`resources/app/product.json`、`out/main.js`、
+  `logs/20261221T121445/main.log`）与 web 授权页 chunk（`authpage.js`）确认协议细节。
+- **新流程**：
+  - 授权 URL：`auth_from=trae`、`client_id=ono9krqynydwx5`、`plugin_version=2.3.119685`、
+    `x_app_version=3.4.38`、`x_device_type=windows`、`x_os_version=Windows 11 Pro`，
+    PKCE verifier = 48 随机字节 base64url，challenge = S256，`login_trace_id` = 每次登录随机 UUID，
+    `auth_callback_url` 必须匹配 `http://127.0.0.1:<port>/authorize`。
+  - 回调：3.4.x 授权页调 `GetPCAuthCode` 后跳到 `127.0.0.1:<port>/authorize?authCodeInfo={"AuthCode":...}&loginTraceID=<uuid>&host=...`；
+    旧 `refreshToken` 回调仍兼容解析。
+  - 换票：`POST https://api.trae.cn/trae/api/v3/oauth/ExchangeToken`，body `{ClientID, AuthCode, CodeVerifier, DeviceInfo, IDEVersion}`；
+    `DeviceInfo` 含 `DeviceID/MachineID/PlatformCode=IDE_PC/DeviceType=PC/ClientVersion=3.4.38/DevicePublicKey(P-256 SPKI PEM)/OSInfo=windows/OSVersion=Windows 11 Pro` 等；
+    返回含 `BoundDeviceID/DeviceBindStatus=BOUND`。
+  - 刷新：同端点 `{ClientID, ClientSecret:"", RefreshToken, DeviceInfo, DeviceProof, IDEVersion}`，
+    `DeviceProof` = `{Signature, Timestamp(秒), Nonce(16 字节 hex)}`；Signature 是 ES256 的 ASN.1 DER 编码经 base64（对齐客户端 Node `crypto.sign` 的输出，非 64 字节 raw r||s），
+    签名原文 POST + newline + /trae/api/v3/oauth/ExchangeToken + newline + ClientID + newline + RefreshToken + newline + timestamp + newline + nonce。
+    设备密钥必须是首次登录时 `DeviceInfo.DevicePublicKey` 对应的那把，因此设备密钥对随凭据持久化。
+- **修改**：
+  - `src/providers/trae/region.rs`：CN `oauth_base` 改 `https://api.trae.cn`；新增 `OAUTH_EXCHANGE_PATH_V3`
+    与 `LEGACY_OAUTH_BASE=https://api.trae.com.cn`。
+  - `src/providers/trae/auth.rs`：重写 `start`/`complete`/`parse_callback_url`，新增 PKCE（`new_code_verifier`/`code_challenge`）、
+    设备 keypair（`new_device_key_pair`，p256 PKCS#8/SPKI PEM）、`device_proof`（ES256）、`exchange_auth_code`、
+    `refresh_exchange`（有设备密钥走 v3 带证明；无密钥回退旧 `api.trae.com.cn/cloudide/...` 无签名刷新）；
+    `TraeDeviceMaterial` 收拢一次登录的 5 个秘密参数（满足 clippy 参数上限）；
+    `parse_callback_url` 支持 `authCodeInfo` + `loginTraceID` + `host`，兼容旧 `refreshToken`。
+  - `src/providers/trae/credential.rs`：`TraeCredential` 新增 `device_private_key`/`device_public_key`
+    （Debug 只显示 `has_device_key`，Drop 时 zeroize 私钥，`to_json`/`from_credential` 读写）；`has_device_key()`。
+  - `src/providers/trae/http.rs`：`refresh` 改调 `refresh_exchange`。
+  - `src/admin/auth/trae.rs`：授权流 secrets 增 `code_verifier`/设备密钥对；回调地址由 `redirect_url` 端口派生
+    `http://127.0.0.1:<port>/authorize`；complete 传 `TraeDeviceMaterial`。
+  - `src/admin/api/mod.rs` + `src/admin/mod.rs`：新增公开路由 `GET /authorize`（`oauth_authorize_callback`），
+    只回粘贴提示页，不回显/不落库 `authCodeInfo`。
+  - `src/admin/account/mod.rs`：`persist_trae_session` 补空设备密钥字段。
+  - `web/app.js`：TRAE 授权说明更新为 3.4.x 流程。
+  - 文档：`docs/PROVIDERS.md` TRAE 协议/管理台条目更新；版本 0.2.121（Cargo.toml / Cargo.lock / README.md）。
+- **测试**：
+  - `trae/auth.rs`：新增/改写 `login_url_matches_the_34x_client_shape`、`start_builds_pkce_device_key_and_full_query`、
+    `a_non_loopback_callback_is_rejected`、`code_callback_is_parsed`、`device_proof_signs_the_client_input`、
+    `completion_exchanges_auth_code_and_fills_missing_identity`、`completion_still_accepts_a_legacy_refresh_token_callback` 等；
+  - `trae/tests.rs`：新增 `a_device_key_credential_refreshes_on_v3_with_device_proof`（校验 v3 路径、DeviceInfo、
+    DeviceProof 验签、刷新后设备密钥保留）；旧 `refreshable_credential`（无设备密钥）继续走旧无签名路径测试通过。
+  - `admin/tests.rs`：TRAE 授权流测试改为 `authCodeInfo` 回调 + `/authorize` 粘贴页 + `client_id=ono9krqynydwx5` + UUID trace，
+    断言凭据落库含设备公/私钥。
+  - 全量 **1244 passed**；`cargo clippy --all-targets -- -D warnings` 干净；`cargo fmt --check` 干净。
+- **未做/边界**：未发起真实 TRAE 上游登录（需浏览器与账号；上游请求形态取自本机客户端日志，全部测试为本地 Mock）。
+  旧凭据（无设备密钥）仍可走 legacy 路径刷新；如上游下线旧端点则需重登一次获取设备密钥。
+  管理台生成的登录默认回调端口 = 监听端口（8787）；浏览器若不在本机，粘贴回调仍走面板输入框。

@@ -12,8 +12,14 @@
 
 ## 2. 安全与合规红线
 
-- 不实现：验证码破解、批量注册、设备指纹伪造、客户端身份冒充、封禁后自动换号续跑、
+- 不实现：验证码破解、批量注册、客户端身份冒充、封禁后自动换号续跑、
   额度/风控绕过、未授权的凭据共享。
+- **设备标识例外（仅 TRAE）**：TRAE 登录时若运维未提供 `machineId`/`deviceId`，允许
+  **每次登录随机生成一对 hex32** 并随该账号凭据保存（对齐参考实现
+  `Coding2API src/provider/trae/callback.py:31` `new_machine_identity`）。理由：TRAE
+  在授权/换票阶段不校验这对值，它只作为推理请求头；随机对只用于让自己这条单用户网关
+  的登录免手填，不改变浏览器指纹、不冒用他人身份。**此例外不扩展到其他 Provider**
+  （DuBao、Qoder、WorkBuddy 等设备身份仍必须是真实客户端值或不发）。
 - 签到/权益领取（`/v1/ops/claim`、`/v1/ops/confirm`）默认不实现，除非上游明确允许自动化。
 - 凭据只经 `security::SecretBox` 加解密；日志、错误、管理 API 不得输出 token/cookie/Authorization。
 - 未知额度必须保持 `unknown`（数值为 `null`），不得写成 0 或无限。

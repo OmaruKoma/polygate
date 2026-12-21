@@ -5,6 +5,7 @@
 //! headers and body, so signed-header and body assertions are possible without
 //! a network.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,6 +42,8 @@ pub struct Reply {
     pub delay: Duration,
     /// Write this many body bytes, flush, then pause before sending the rest.
     pub stall: Option<(usize, Duration)>,
+    /// Extra response headers (e.g. `Guard-Retry-After-Ms`).
+    pub headers: Vec<(String, String)>,
 }
 
 impl Reply {
@@ -51,6 +54,7 @@ impl Reply {
             body: body.into(),
             delay: Duration::ZERO,
             stall: None,
+            headers: Vec::new(),
         }
     }
 
@@ -61,6 +65,7 @@ impl Reply {
             body: body.into(),
             delay: Duration::ZERO,
             stall: None,
+            headers: Vec::new(),
         }
     }
 
@@ -79,11 +84,20 @@ impl Reply {
             ..Self::sse(body)
         }
     }
+
+    /// Attach an extra response header.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
 }
 
 pub struct Server {
     pub base_url: String,
     requests: Arc<Mutex<Vec<Recorded>>>,
+    /// Responses where the follow-up write failed because the client closed the
+    /// connection first. Used to assert server-side cancellation.
+    disconnects: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -101,6 +115,11 @@ impl Server {
     pub fn request_count(&self) -> usize {
         self.requests.lock().len()
     }
+
+    /// How many responses hit a closed connection (client cancelled mid-body).
+    pub fn disconnects(&self) -> usize {
+        self.disconnects.load(Ordering::SeqCst)
+    }
 }
 
 pub async fn spawn_server<F>(handler: F) -> Server
@@ -111,6 +130,8 @@ where
     let addr = listener.local_addr().expect("addr");
     let requests = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&requests);
+    let disconnects = Arc::new(AtomicUsize::new(0));
+    let state_disconnects = Arc::clone(&disconnects);
     let handler = Arc::new(handler);
     let task = tokio::spawn(async move {
         loop {
@@ -118,6 +139,7 @@ where
                 return;
             };
             let recorded = Arc::clone(&recorded);
+            let disconnects = Arc::clone(&state_disconnects);
             let handler = Arc::clone(&handler);
             tokio::spawn(async move {
                 let Some(request) = read_request(&mut socket).await else {
@@ -139,12 +161,18 @@ where
                     503 => "Service Unavailable",
                     _ => "Error",
                 };
+                let extra: String = reply
+                    .headers
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {value}\r\n"))
+                    .collect();
                 let head = format!(
-                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
                     reply.status,
                     reason,
                     reply.content_type,
-                    reply.body.len()
+                    reply.body.len(),
+                    extra
                 );
                 let _ = socket.write_all(head.as_bytes()).await;
                 if let Some((split_at, pause)) = reply.stall {
@@ -152,7 +180,21 @@ where
                     let (first, rest) = reply.body.as_bytes().split_at(split_at);
                     let _ = socket.write_all(first).await;
                     let _ = socket.flush().await;
-                    tokio::time::sleep(pause).await;
+                    // Wait out the pause while watching for the peer to close.
+                    // A TCP write to a half-closed socket often succeeds into the
+                    // send buffer, so EOF on read is the reliable cancel signal.
+                    let mut probe = [0u8; 1];
+                    match tokio::time::timeout(pause, socket.read(&mut probe)).await {
+                        Ok(Ok(0)) => {
+                            // Client closed the connection: a real upstream cancel.
+                            disconnects.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                        Ok(Ok(_)) | Ok(Err(_)) => {}
+                        Err(_) => {
+                            // Still connected after the pause; send the rest.
+                        }
+                    }
                     let _ = socket.write_all(rest).await;
                 } else {
                     let _ = socket.write_all(reply.body.as_bytes()).await;
@@ -165,6 +207,7 @@ where
     Server {
         base_url: format!("http://{addr}"),
         requests,
+        disconnects,
         task,
     }
 }

@@ -36,6 +36,11 @@ use crate::error::{ErrorKind, GatewayError};
 use crate::quota::QuotaStatus;
 use crate::storage::Storage;
 
+/// Ceiling for an upstream-provided account cooldown (24 h). An explicit
+/// `Retry-After` from the upstream is honoured up to this bound; beyond it the
+/// account is treated as restricted and probed again rather than parked forever.
+const UPSTREAM_COOLDOWN_CEILING_SECS: u64 = 24 * 60 * 60;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureClass {
     /// The request may be retried elsewhere without duplicating work (429/402/
@@ -91,6 +96,11 @@ struct AccountState {
     consecutive_failures: u32,
     current_weight: i64,
     cooldown_until: Option<i64>,
+    /// Per-model cooldown. DuMate (and peers) rate-limit **per model**, not per
+    /// account: `deepseek` can be in a 18-min guard while `glm-5` answers 200 on
+    /// the same account. Parking the whole account would drop the healthy models
+    /// too, so a model-scoped `Guard-Retry-After-Ms` lands here instead.
+    model_cooldown: HashMap<String, i64>,
 }
 
 #[derive(Default)]
@@ -134,6 +144,18 @@ impl Scheduler {
         region: Region,
         candidates: &[Account],
     ) -> Result<Account, GatewayError> {
+        self.select_for(kind, region, candidates, None).await
+    }
+
+    /// Model-aware selection: an account parked for one model is still usable
+    /// for the others on that same account.
+    pub async fn select_for(
+        &self,
+        kind: ProviderKind,
+        region: Region,
+        candidates: &[Account],
+        model: Option<&str>,
+    ) -> Result<Account, GatewayError> {
         if candidates.is_empty() {
             return Err(no_capacity(kind, region, "no available account"));
         }
@@ -143,6 +165,10 @@ impl Scheduler {
         for account in candidates {
             if self.in_cooldown(&account.id, now) {
                 rejections.push(account, "cooling down after repeated failures");
+                continue;
+            }
+            if self.model_cooling(&account.id, model, now) {
+                rejections.push(account, "cooling down for this model");
                 continue;
             }
             if let Some(reason) = self.quota_exclusion(&account.id).await {
@@ -199,10 +225,44 @@ impl Scheduler {
 
     /// Release the in-flight slot and update health counters.
     pub fn release(&self, account_id: &str, failure: Option<ErrorKind>) {
+        self.release_with_retry(account_id, failure, None, None);
+    }
+
+    /// Release the in-flight slot, honouring an upstream-provided cooldown.
+    ///
+    /// Some upstreams answer an *account-level* rate limit with an explicit
+    /// wait (DuMate's `Guard-Retry-After-Ms`, or a `Retry-After` header). That
+    /// is not a per-request throttle: the account is unusable for that long, so
+    /// it is parked for the full hint (capped) instead of being retried or
+    /// cooled for the much shorter generic backoff. Without this the pool keeps
+    /// selecting the same limited account and every request burns to a 429.
+    pub fn release_with_retry(
+        &self,
+        account_id: &str,
+        failure: Option<ErrorKind>,
+        retry_after: Option<u64>,
+        model: Option<&str>,
+    ) {
         let now = Utc::now().timestamp();
         let mut state = self.state.lock();
         let entry = state.accounts.entry(account_id.to_string()).or_default();
         entry.inflight = entry.inflight.saturating_sub(1);
+        if let (Some(seconds), true) = (retry_after, failure.is_some()) {
+            if seconds > 0 {
+                let cooldown = seconds.min(UPSTREAM_COOLDOWN_CEILING_SECS);
+                let until = now.saturating_add(cooldown as i64);
+                // A model hint means the limit is model-scoped (DuMate); park
+                // only that model and leave the account usable for the rest.
+                match model.map(str::trim).filter(|m| !m.is_empty()) {
+                    Some(m) => {
+                        entry.model_cooldown.insert(m.to_string(), until);
+                    }
+                    None => entry.cooldown_until = Some(until),
+                }
+                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                return;
+            }
+        }
         match failure.map(classify_failure) {
             Some(FailureClass::Uncertain) => {
                 entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
@@ -255,6 +315,77 @@ impl Scheduler {
             cooling_until: entry
                 .and_then(|entry| entry.cooldown_until)
                 .filter(|until| *until > now),
+            model_quarantine: entry
+                .map(|entry| {
+                    let mut parked: Vec<(String, i64)> = entry
+                        .model_cooldown
+                        .iter()
+                        .filter(|(_, until)| **until > now)
+                        .map(|(model, until)| (model.clone(), *until))
+                        .collect();
+                    parked.sort();
+                    parked
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Whether this account is parked for the specific model. A missing model or
+    /// an empty map is never a cooldown.
+    /// Whether this account is parked for the specific model. A missing model or
+    /// an empty map is never a cooldown. `pub` (rather than private) because the
+    /// session router drops a pin/binding targeting a parked model.
+    pub fn model_cooling_for(&self, account_id: &str, model: Option<&str>, now: i64) -> bool {
+        self.model_cooling(account_id, model, now)
+    }
+
+    /// Park one (account, model) pair for the configured quarantine window
+    /// after the upstream rejected that exact model as unavailable for this
+    /// account (403/404 `ModelUnavailable`). The account keeps serving its
+    /// other models, so a target the account cannot use (an unentitled GLM,
+    /// a model id it lacks) stops being retried on every new session without
+    /// an operator toggling anything. A zero window disables it.
+    pub fn quarantine_model(&self, account_id: &str, model: Option<&str>) {
+        let secs = self.config.model_quarantine_secs;
+        if secs == 0 {
+            return;
+        }
+        let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+            return;
+        };
+        let until = Utc::now()
+            .timestamp()
+            .saturating_add(secs.min(UPSTREAM_COOLDOWN_CEILING_SECS) as i64);
+        let mut state = self.state.lock();
+        state
+            .accounts
+            .entry(account_id.to_string())
+            .or_default()
+            .model_cooldown
+            .insert(model.to_string(), until);
+    }
+
+    fn model_cooling(&self, account_id: &str, model: Option<&str>, now: i64) -> bool {
+        let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+            return false;
+        };
+        let mut state = self.state.lock();
+        match state.accounts.get_mut(account_id) {
+            Some(entry) => {
+                // Drop an expired entry so the map does not grow without bound.
+                if entry
+                    .model_cooldown
+                    .get(model)
+                    .is_some_and(|until| *until <= now)
+                {
+                    entry.model_cooldown.remove(model);
+                }
+                entry
+                    .model_cooldown
+                    .get(model)
+                    .is_some_and(|until| *until > now)
+            }
+            None => false,
         }
     }
 
@@ -298,6 +429,9 @@ pub struct RuntimeSnapshot {
     pub inflight: u32,
     pub consecutive_failures: u32,
     pub cooling_until: Option<i64>,
+    /// Models currently quarantined for this account and their expiry (unix
+    /// seconds). Empty when nothing is parked.
+    pub model_quarantine: Vec<(String, i64)>,
 }
 
 impl Default for Scheduler {
@@ -477,6 +611,119 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(picked.id, "b");
+    }
+
+    #[tokio::test]
+    async fn an_upstream_retry_hint_parks_the_account_for_that_long() {
+        let scheduler = Scheduler::new(
+            SchedulerConfig {
+                failure_threshold: 3,
+                cooldown_base_secs: 1,
+                cooldown_max_secs: 1,
+                ..SchedulerConfig::default()
+            },
+            None,
+        );
+        // A rate limit with an explicit 8h hint parks the account for far longer
+        // than the generic 1s backoff would, and without needing the threshold.
+        scheduler.release_with_retry("a", Some(ErrorKind::RateLimited), Some(8 * 60 * 60), None);
+        let until = {
+            let state = scheduler.state.lock();
+            state
+                .accounts
+                .get("a")
+                .and_then(|entry| entry.cooldown_until)
+                .expect("cooldown set")
+        };
+        let left = until - Utc::now().timestamp();
+        assert!((left - 8 * 60 * 60).abs() < 5, "left = {left}");
+    }
+
+    #[tokio::test]
+    async fn a_model_hint_parks_only_that_model() {
+        let scheduler = Scheduler::new(SchedulerConfig::default(), None);
+        // A DuMate rate limit on one model must not take the account out of
+        // rotation for the rest: the hint parks the model, not the account.
+        scheduler.release_with_retry(
+            "a",
+            Some(ErrorKind::RateLimited),
+            Some(600),
+            Some("deepseek-v4-pro"),
+        );
+        let candidates = vec![account("a", 1)];
+        assert!(!scheduler.in_cooldown("a", Utc::now().timestamp()));
+        let parked = scheduler
+            .select_for(
+                ProviderKind::Mock,
+                Region::Cn,
+                &candidates,
+                Some("deepseek-v4-pro"),
+            )
+            .await;
+        assert!(parked.is_err(), "the same model must be parked");
+        let other = scheduler
+            .select_for(ProviderKind::Mock, Region::Cn, &candidates, Some("glm-53"))
+            .await
+            .expect("another model still selectable");
+        assert_eq!(other.id, "a");
+    }
+
+    #[tokio::test]
+    async fn quarantine_parks_one_model_and_spares_the_rest() {
+        // A `ModelUnavailable` rejection parks only that (account, model) pair
+        // for the configured window; the account keeps serving other models and
+        // the same model on another account is unaffected.
+        let scheduler = Scheduler::new(SchedulerConfig::default(), None);
+        scheduler.quarantine_model("a", Some("glm-54"));
+        let candidates = vec![account("a", 1), account("b", 1)];
+        let parked = scheduler
+            .select_for(ProviderKind::Mock, Region::Cn, &candidates, Some("glm-54"))
+            .await
+            .expect("b still serves glm-54");
+        assert_eq!(parked.id, "b");
+        let other = scheduler
+            .select_for(ProviderKind::Mock, Region::Cn, &candidates, Some("glm-53"))
+            .await
+            .expect("both accounts serve glm-53");
+        assert!(other.id == "a" || other.id == "b");
+    }
+
+    #[test]
+    fn a_zero_quarantine_window_disables_it() {
+        let scheduler = Scheduler::new(
+            SchedulerConfig {
+                model_quarantine_secs: 0,
+                ..SchedulerConfig::default()
+            },
+            None,
+        );
+        scheduler.quarantine_model("a", Some("glm-54"));
+        assert!(!scheduler.model_cooling_for("a", Some("glm-54"), Utc::now().timestamp()));
+    }
+
+    #[test]
+    fn quarantine_shows_up_in_the_runtime_snapshot() {
+        let scheduler = Scheduler::new(SchedulerConfig::default(), None);
+        scheduler.quarantine_model("a", Some("glm-54"));
+        let snapshot = scheduler.runtime("a");
+        assert_eq!(snapshot.model_quarantine.len(), 1);
+        assert_eq!(snapshot.model_quarantine[0].0, "glm-54");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_retry_hint_is_capped() {
+        let scheduler = Scheduler::new(SchedulerConfig::default(), None);
+        scheduler.release_with_retry("a", Some(ErrorKind::RateLimited), Some(u64::MAX / 2), None);
+        let until = {
+            let state = scheduler.state.lock();
+            state
+                .accounts
+                .get("a")
+                .and_then(|entry| entry.cooldown_until)
+                .expect("cooldown set")
+        };
+        let left = until - Utc::now().timestamp();
+        assert!(left <= UPSTREAM_COOLDOWN_CEILING_SECS as i64);
     }
 
     #[tokio::test]

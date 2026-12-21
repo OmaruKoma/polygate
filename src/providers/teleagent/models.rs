@@ -15,6 +15,24 @@ use crate::providers::UpstreamModel;
 
 use super::region;
 
+/// The six models the official client actually shows in its picker
+/// (model-options `category` preset/frontier). Internal helper aliases the
+/// upstream may still answer (`chat-lite`, `chat-nano`, …) are deliberately NOT
+/// exposed: they are not in the official catalogue and their billing/audit is
+/// unclear. The operator opted to keep the gateway to the visible set only.
+pub const EXPOSED_MODELS: &[&str] = &[
+    "chat-pro",
+    "chat-flagship",
+    "chat-flash",
+    "xing4.1-preview",
+    "qwen4-max",
+    "kimi-k3.1-pro-a",
+];
+
+fn is_exposed(id: &str) -> bool {
+    EXPOSED_MODELS.iter().any(|m| m.eq_ignore_ascii_case(id))
+}
+
 /// Operator-declared limits for models whose upstream entry is `null`
 /// (`model.context` / `model.max_output` in the provider options).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,7 +69,7 @@ pub fn parse_catalog_with(
             continue;
         };
         let id = id.trim();
-        if id.is_empty() {
+        if id.is_empty() || !is_exposed(id) {
             continue;
         }
         let display_name = item
@@ -82,7 +100,7 @@ pub fn parse_catalog_with(
 
     for id in extra {
         let id = id.trim();
-        if id.is_empty() || models.iter().any(|model| model.id == id) {
+        if id.is_empty() || !is_exposed(id) || models.iter().any(|model| model.id == id) {
             continue;
         }
         let mut model = UpstreamModel::new(id);
@@ -169,24 +187,43 @@ mod tests {
     }
 
     #[test]
-    fn extra_ids_are_added_without_duplicating_the_catalogue() {
+    fn only_the_six_visible_models_are_exposed() {
+        // `chat-lite` / `chat-nano` are internal aliases: not in the official
+        // picker, unclear billing. They must never surface, whether they arrive
+        // in the catalogue or in `extra`.
         let models = parse_catalog_with(
-            &json!({"data": {"models": [{"model": "chat-pro", "context_limit": null}]}}),
-            Limits {
-                context: Some(1_000_000),
-                max_output: None,
-            },
-            &[
-                "chat-lite".to_string(),
-                "chat-pro".to_string(),
-                " ".to_string(),
-            ],
+            &json!({"data": {"models": [
+                {"model": "chat-pro", "context_limit": null},
+                {"model": "chat-lite", "context_limit": null},
+                {"model": "chat-nano", "context_limit": null},
+                {"model": "xing4.1-preview", "context_limit": null}
+            ]}}),
+            Limits::default(),
+            &["chat-lite".to_string(), "qwen4-max".to_string()],
         )
         .expect("catalogue");
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "chat-pro");
-        assert_eq!(models[1].id, "chat-lite");
-        assert_eq!(models[1].context_window, Some(1_000_000));
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["chat-pro", "xing4.1-preview", "qwen4-max"]);
+        assert!(models
+            .iter()
+            .all(|m| m.id != "chat-lite" && m.id != "chat-nano"));
+    }
+
+    #[test]
+    fn the_exposed_set_is_exactly_the_six_visible_models() {
+        assert_eq!(EXPOSED_MODELS.len(), 6);
+        for id in [
+            "chat-pro",
+            "chat-flagship",
+            "chat-flash",
+            "xing4.1-preview",
+            "qwen4-max",
+            "kimi-k3.1-pro-a",
+        ] {
+            assert!(is_exposed(id), "{id}");
+        }
+        assert!(!is_exposed("chat-lite"));
+        assert!(!is_exposed("chat-nano"));
     }
 
     #[test]

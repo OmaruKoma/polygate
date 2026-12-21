@@ -5,7 +5,7 @@
 //! model call to `https://dumate-svc.baidu.com/gateway/apis/v1`, which speaks
 //! standard OpenAI chat completions (real `tool_calls`, streaming).
 //!
-//! The credential is a `personal` gateway bearer valid ~18 h, minted from the
+//! The credential is a `personal` gateway bearer valid ~24 h (measured 2026-12-17), minted from the
 //! console cookie session. This adapter does not re-mint it; an expired bearer
 //! is reported so the operator re-seeds. The optional console cookie also
 //! powers the points probe and the daily login bonus (replacing the retired

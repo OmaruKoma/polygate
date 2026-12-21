@@ -236,6 +236,7 @@ pub fn parse_response(
         message: ChatMessage::new(MessageRole::Assistant, content),
         finish_reason: finish,
         usage,
+        real_model: None,
         created_at: chrono::Utc::now(),
     })
 }

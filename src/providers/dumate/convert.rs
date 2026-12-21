@@ -5,8 +5,15 @@
 //! reasoning (observed on responses, never echoed back) and the usual sampling
 //! knobs.
 //!
-//! Deliberate omissions:
-//! * no thinking-mode injection — that is a client behaviour;
+//! Thinking control (measured 2026-12-06): the upstream ignores a bare
+//! `reasoning_effort` (`reasoning_tokens` did not move for `max` or `none`), but
+//! honours `thinking:{type:"disabled"}` together with `enable_thinking:false`
+//! (`reasoning_tokens` disappears entirely). So an "off" request is translated
+//! to that pair, and enabling reasoning asks for the tier the upstream models
+//! actually carry (`high`) instead of forwarding an arbitrary effort the model
+//! may reject.
+//!
+//! Other deliberate omissions:
 //! * assistant `reasoning_content` is observed and never sent back as input;
 //! * `auto-*` routing modes are forwarded verbatim as `model` (the server
 //!   resolves them).
@@ -49,7 +56,44 @@ pub fn build_body(request: &ChatRequest, stream: bool) -> Result<Value, GatewayE
     if !request.stop.is_empty() {
         body.insert("stop".into(), json!(request.stop));
     }
+    apply_thinking(&mut body, request);
     Ok(Value::Object(body))
+}
+
+/// The spellings a client may use to mean "do not think". DuMate only honours
+/// the explicit `thinking.disabled` pair, so every spelling maps to it.
+const THINKING_OFF_SPELLINGS: [&str; 5] = ["off", "none", "disabled", "false", "0"];
+
+fn apply_thinking(body: &mut Map<String, Value>, request: &ChatRequest) {
+    let effort = request
+        .reasoning_effort
+        .as_deref()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    if let Some(effort) = effort {
+        if THINKING_OFF_SPELLINGS.contains(&effort.as_str()) {
+            body.insert("thinking".into(), json!({"type": "disabled"}));
+            body.insert("enable_thinking".into(), json!(false));
+        } else {
+            // A non-off tier: the upstream models carry a fixed tier; ask for the
+            // strongest one it actually supports rather than echoing an effort
+            // some model rejects.
+            body.insert("enable_thinking".into(), json!(true));
+            body.insert("reasoning_effort".into(), json!("high"));
+        }
+        return;
+    }
+    match request.enable_thinking {
+        Some(false) => {
+            body.insert("thinking".into(), json!({"type": "disabled"}));
+            body.insert("enable_thinking".into(), json!(false));
+        }
+        Some(true) => {
+            body.insert("enable_thinking".into(), json!(true));
+            body.insert("reasoning_effort".into(), json!("high"));
+        }
+        None => {}
+    }
 }
 
 fn messages_to_upstream(messages: &[ChatMessage]) -> Result<Vec<Value>, GatewayError> {
@@ -230,6 +274,7 @@ pub fn parse_response(
         message: ChatMessage::new(MessageRole::Assistant, content),
         finish_reason: finish,
         usage,
+        real_model: None,
         created_at: chrono::Utc::now(),
     })
 }
@@ -308,5 +353,44 @@ mod tests {
             .iter()
             .any(|block| matches!(block, ContentBlock::Reasoning { .. }));
         assert!(has_reasoning);
+    }
+
+    #[test]
+    fn thinking_off_translates_to_the_disabled_pair() {
+        // Measured 2026-12-06: only thinking.disabled + enable_thinking:false
+        // actually stops reasoning; a bare reasoning_effort is ignored.
+        for off in ["off", "none", "disabled", "false", "0"] {
+            let mut request = request();
+            request.reasoning_effort = Some(off.to_string());
+            let body = build_body(&request, false).expect("body");
+            assert_eq!(body["thinking"]["type"], "disabled", "effort={off}");
+            assert_eq!(body["enable_thinking"], false, "effort={off}");
+        }
+    }
+
+    #[test]
+    fn thinking_on_asks_for_the_supported_tier() {
+        let mut request = request();
+        request.reasoning_effort = Some("max".into());
+        let body = build_body(&request, false).expect("body");
+        assert_eq!(body["enable_thinking"], true);
+        assert_eq!(body["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn enable_thinking_false_matches_the_off_spellings() {
+        let mut request = request();
+        request.enable_thinking = Some(false);
+        let body = build_body(&request, false).expect("body");
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert_eq!(body["enable_thinking"], false);
+    }
+
+    #[test]
+    fn no_thinking_request_emits_no_thinking_fields() {
+        let body = build_body(&request(), false).expect("body");
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("enable_thinking").is_none());
+        assert!(body.get("reasoning_effort").is_none());
     }
 }

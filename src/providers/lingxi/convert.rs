@@ -5,8 +5,12 @@
 //! reasoning (observed on responses, never echoed back) and the usual sampling
 //! knobs.
 //!
-//! Deliberate omissions:
-//! * no thinking-mode injection — that is a client behaviour;
+//! Thinking control (measured 2026-12-06): the upstream reads the flat
+//! `reasoning_effort` (`low`/`high`/`max`) and **refuses to turn thinking off**
+//! ("该模型始终思考，不支持关闭思考"). A tier is forwarded; an off spelling is
+//! omitted instead of being sent as `thinking.disabled` (which would 400).
+//!
+//! Other deliberate omissions:
 //! * assistant `reasoning_content` is observed and never sent back as input;
 //! * `auto-*` routing modes are forwarded verbatim as `model` (the server
 //!   resolves them).
@@ -49,7 +53,33 @@ pub fn build_body(request: &ChatRequest, stream: bool) -> Result<Value, GatewayE
     if !request.stop.is_empty() {
         body.insert("stop".into(), json!(request.stop));
     }
+    apply_thinking(&mut body, request);
     Ok(Value::Object(body))
+}
+
+/// Spellings a caller may use to mean "do not think".
+const THINKING_OFF_SPELLINGS: [&str; 5] = ["off", "none", "disabled", "false", "0"];
+
+fn apply_thinking(body: &mut Map<String, Value>, request: &ChatRequest) {
+    let effort = request
+        .reasoning_effort
+        .as_deref()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    // Measured 2026-12-06: Lingxi rejects an "off" request outright —
+    // `400 该模型始终思考，不支持关闭思考；请使用 low、high 或 max`. So an off
+    // intent is *omitted* (the model then uses its own default) rather than sent
+    // as `thinking.disabled`, which would turn an otherwise valid call into 400.
+    if let Some(effort) = effort {
+        if !THINKING_OFF_SPELLINGS.contains(&effort.as_str()) {
+            body.insert("reasoning_effort".into(), json!(effort));
+            body.insert("enable_thinking".into(), json!(true));
+        }
+        return;
+    }
+    if request.enable_thinking == Some(true) {
+        body.insert("enable_thinking".into(), json!(true));
+    }
 }
 
 fn messages_to_upstream(messages: &[ChatMessage]) -> Result<Vec<Value>, GatewayError> {
@@ -230,6 +260,7 @@ pub fn parse_response(
         message: ChatMessage::new(MessageRole::Assistant, content),
         finish_reason: finish,
         usage,
+        real_model: None,
         created_at: chrono::Utc::now(),
     })
 }
@@ -308,5 +339,55 @@ mod tests {
             .iter()
             .any(|block| matches!(block, ContentBlock::Reasoning { .. }));
         assert!(has_reasoning);
+    }
+
+    fn thinking_req() -> ChatRequest {
+        ChatRequest::new(
+            "m",
+            vec![ChatMessage::new(
+                MessageRole::User,
+                vec![ContentBlock::text("hi")],
+            )],
+        )
+    }
+
+    #[test]
+    fn an_off_effort_is_omitted_not_refused() {
+        // Lingxi answers 400 for any "turn thinking off" request, so an off
+        // intent must send neither field (the model keeps its default).
+        for off in ["off", "none", "disabled", "false", "0"] {
+            let mut request = thinking_req();
+            request.reasoning_effort = Some(off.into());
+            let body = build_body(&request, false).expect("body");
+            assert!(body.get("thinking").is_none(), "effort={off}");
+            assert!(body.get("enable_thinking").is_none(), "effort={off}");
+            assert!(body.get("reasoning_effort").is_none(), "effort={off}");
+        }
+    }
+
+    #[test]
+    fn enable_thinking_false_is_also_omitted() {
+        let mut request = thinking_req();
+        request.enable_thinking = Some(false);
+        let body = build_body(&request, false).expect("body");
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("enable_thinking").is_none());
+    }
+
+    #[test]
+    fn a_tier_is_forwarded_and_enables_thinking() {
+        let mut request = thinking_req();
+        request.reasoning_effort = Some("High".into());
+        let body = build_body(&request, false).expect("body");
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["enable_thinking"], true);
+    }
+
+    #[test]
+    fn silence_injects_nothing() {
+        let body = build_body(&thinking_req(), false).expect("body");
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("enable_thinking").is_none());
+        assert!(body.get("reasoning_effort").is_none());
     }
 }

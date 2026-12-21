@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use super::Gateway;
+use super::{needs_recheck, sweep_covers, Gateway};
+use crate::accounts::{Account, AuthStatus};
 use crate::config::{Config, ProviderKind, Region};
 use crate::error::ErrorKind;
 
@@ -760,4 +761,41 @@ enabled = true
         .await
         .expect_err("unknown identity must fail");
     assert!(error.to_string().contains("client.identity"), "{error}");
+}
+
+/// A DuMate account parked as Expired by a wrong-model 403 must be re-probed
+/// every sweep: that is the only path that lifts the parks without a re-import.
+#[test]
+fn the_periodic_sweep_covers_dumate_and_raccoon() {
+    assert!(sweep_covers(ProviderKind::Dumate));
+    assert!(sweep_covers(ProviderKind::Raccoon));
+    assert!(!sweep_covers(ProviderKind::Qoder));
+    assert!(!sweep_covers(ProviderKind::Joycode));
+}
+
+#[test]
+fn an_expired_dumate_account_is_rechecked_on_every_sweep() {
+    let mut account = Account {
+        id: "acc".into(),
+        provider: "dumate-cn".into(),
+        kind: ProviderKind::Dumate,
+        region: Region::Cn,
+        name: "DuMate".into(),
+        credential_hint: String::new(),
+        external_id: None,
+        enabled: true,
+        weight: 1,
+        max_concurrency: 4,
+        quota_group: None,
+        auth_status: AuthStatus::Expired,
+        auth_checked_at: Some(chrono::Utc::now()),
+        last_error: Some("model_access_denied".into()),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        metadata: json!({}),
+    };
+    assert!(needs_recheck(&account));
+    // A healthy account is not poked.
+    account.auth_status = AuthStatus::Valid;
+    assert!(!needs_recheck(&account));
 }

@@ -7,9 +7,15 @@
 //!   writes to disk.
 //!
 //! Compatibility boundary: `machineId`/`deviceId` are carried **only** when the
-//! operator imported them. This adapter never generates or substitutes device
-//! identifiers — that would be device-fingerprint forgery, which the project
-//! forbids (AGENTS.md §2).
+//! operator imported them. The browser authorization flow generates a fresh
+//! pair per login (the TRAE-only exception in AGENTS.md §2); the inference
+//! adapter itself never generates or substitutes identifiers.
+//!
+//! Device keypair: the 3.4.x client binds the refresh token to a P-256 device
+//! key whose public half is sent as `DeviceInfo.DevicePublicKey` at exchange
+//! time; later refreshes sign a `DeviceProof` with the private half. Both PEMs
+//! are stored with the credential. Legacy credentials have none and refresh
+//! through the unsigned path.
 //!
 //! `apiHost` is operator-controlled, so it is checked against the realm before
 //! it is ever stored or used. An out-of-realm host is rejected at import instead
@@ -40,6 +46,10 @@ pub struct TraeCredential {
     /// Imported device identity. Never generated here; empty means absent.
     pub machine_id: String,
     pub device_id: String,
+    /// 3.4.x device keypair (PKCS#8 PEM private, SPKI PEM public). Empty for a
+    /// credential minted before the 3.4.x exchange or imported manually.
+    pub device_private_key: String,
+    pub device_public_key: String,
     pub enterprise_id: String,
     pub nickname: String,
     /// Unix seconds; `0` means unknown. The JWT `exp` claim is the fallback.
@@ -57,6 +67,7 @@ impl fmt::Debug for TraeCredential {
             .field("api_host", &self.api_host)
             .field("machine_id", &self.machine_id)
             .field("device_id", &self.device_id)
+            .field("has_device_key", &self.has_device_key())
             .field("enterprise_id", &self.enterprise_id)
             .field("expires_at", &self.expires_at)
             .field("region", &self.region)
@@ -68,6 +79,7 @@ impl Drop for TraeCredential {
     fn drop(&mut self) {
         self.access_token.zeroize();
         self.refresh_token.zeroize();
+        self.device_private_key.zeroize();
     }
 }
 
@@ -144,6 +156,12 @@ impl TraeCredential {
                 .or_else(|| first_string(value, "deviceId"))
                 .or_else(|| nested_string(auth, "deviceId"))
                 .unwrap_or_default(),
+            device_private_key: first_string(value, "device_private_key")
+                .or_else(|| nested_string(auth, "devicePrivateKey"))
+                .unwrap_or_default(),
+            device_public_key: first_string(value, "device_public_key")
+                .or_else(|| nested_string(auth, "devicePublicKey"))
+                .unwrap_or_default(),
             enterprise_id: first_string(value, "enterprise_id")
                 .or_else(|| first_string(value, "enterpriseId"))
                 .or_else(|| nested_string(account, "enterpriseId"))
@@ -182,6 +200,12 @@ impl TraeCredential {
         !self.refresh_token.is_empty()
     }
 
+    /// Whether the credential carries the 3.4.x device keypair needed for the
+    /// signed `DeviceProof` refresh.
+    pub fn has_device_key(&self) -> bool {
+        !self.device_private_key.trim().is_empty() && !self.device_public_key.trim().is_empty()
+    }
+
     /// Keep identity and device fields; replace the token and expiry with a
     /// successful ExchangeToken answer.
     pub fn merge_refreshed(&self, data: &Value, now: i64) -> Result<Self, GatewayError> {
@@ -203,6 +227,8 @@ impl TraeCredential {
             api_host: self.api_host.clone(),
             machine_id: self.machine_id.clone(),
             device_id: self.device_id.clone(),
+            device_private_key: self.device_private_key.clone(),
+            device_public_key: self.device_public_key.clone(),
             enterprise_id: self.enterprise_id.clone(),
             nickname: self.nickname.clone(),
             expires_at,
@@ -231,6 +257,8 @@ impl TraeCredential {
             "api_host": self.api_host,
             "machine_id": self.machine_id,
             "device_id": self.device_id,
+            "device_private_key": self.device_private_key,
+            "device_public_key": self.device_public_key,
             "enterprise_id": self.enterprise_id,
             "nickname": self.nickname,
             "expires_at": self.expires_at,

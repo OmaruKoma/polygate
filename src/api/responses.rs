@@ -2,10 +2,14 @@
 //!
 //! The API is a second surface over the same internal protocol. Supported:
 //! plain text input, multi-turn role messages, function tools with
-//! `function_call` / `function_call_output` items, streaming events and usage.
-//! Unsupported fields are rejected explicitly (`deny_unknown_fields`,
-//! `previous_response_id`, non-function tools) instead of being silently
-//! approximated.
+//! `function_call` / `function_call_output` items, replayed `reasoning` items,
+//! streaming events and usage. Unsupported fields are rejected explicitly
+//! (`deny_unknown_fields`, `previous_response_id`, non-function tools,
+//! non-text output formats) instead of being silently approximated. OpenAI
+//! extras that only shape client output — `include`, `service_tier`,
+//! `reasoning.summary`, tool `strict` — are accepted and ignored: the gateway
+//! keeps no provider-side reasoning state to encrypt or store, and forwards
+//! tool schemas verbatim.
 
 use std::collections::HashMap;
 
@@ -54,6 +58,67 @@ pub struct ResponsesRequest {
     pub parallel_tool_calls: Option<bool>,
     #[serde(default)]
     pub previous_response_id: Option<String>,
+    /// `["reasoning.encrypted_content", ...]`. Qoder's agent SDK always sends
+    /// it. There is no provider-side reasoning state here, so it is accepted
+    /// and ignored instead of 400-ing every turn.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub include: Option<Vec<String>>,
+    /// `{ "effort": "low"|"medium"|"high", "summary": "auto" }`. Effort is
+    /// forwarded as the internal hint; the summary mode is client-side.
+    #[serde(default)]
+    pub reasoning: Option<ResponsesReasoning>,
+    /// Client-side prompt-cache hint (Qoder sends its session id here).
+    #[serde(default)]
+    pub prompt_cache_key: Option<String>,
+    /// OpenAI routing tier; no gateway equivalent, accepted and ignored.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub service_tier: Option<String>,
+    /// `{ "format": { "type": "text" | "json_schema", ... } }`. Only the plain
+    /// text format can be honoured.
+    #[serde(default)]
+    pub text: Option<ResponsesText>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesReasoning {
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// `"auto"` / `"concise"` / `"detailed"`; summary items are produced by
+    /// the provider, the gateway passes reasoning deltas through untouched.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesText {
+    #[serde(default)]
+    pub format: Option<ResponsesTextFormat>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesTextFormat {
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Present on `json_schema` formats; rejected in `validate` with a clear
+    /// message instead of failing deserialization on an unknown field.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub name: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub description: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub schema: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub strict: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -80,6 +145,13 @@ pub struct ResponsesItem {
     pub arguments: Option<String>,
     #[serde(default)]
     pub output: Option<Value>,
+    /// `reasoning` items: `summary: [{"type":"summary_text","text":...}]`.
+    #[serde(default)]
+    pub summary: Option<Vec<Value>>,
+    /// `reasoning` items: opaque provider blob. Not re-encryptable here.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub encrypted_content: Option<String>,
     /// Echoed from previous output; accepted and ignored.
     #[serde(default)]
     #[allow(dead_code)]
@@ -99,7 +171,10 @@ pub struct ResponsesTool {
     pub description: Option<String>,
     #[serde(default)]
     pub parameters: Option<Value>,
+    /// Accepted and ignored: `parameters` is forwarded verbatim, so strictness
+    /// is the upstream's call (Qoder's SDK always includes it).
     #[serde(default)]
+    #[allow(dead_code)]
     pub strict: Option<bool>,
 }
 
@@ -120,6 +195,17 @@ impl ResponsesRequest {
             Some(ResponsesInput::Items(items)) => items,
             _ => &[],
         }
+    }
+
+    /// Trimming accessor for `reasoning.effort`; the value is passed through as
+    /// the internal hint and each adapter maps tiers it does not support.
+    fn reasoning_effort(&self) -> Option<String> {
+        self.reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.effort.as_deref())
+            .map(str::trim)
+            .filter(|effort| !effort.is_empty())
+            .map(|effort| effort.to_ascii_lowercase())
     }
 
     fn tool_definitions(&self) -> Result<Vec<ToolDefinition>, GatewayError> {
@@ -292,6 +378,27 @@ impl WireRequest for ResponsesRequest {
                 "`max_output_tokens` must be greater than zero",
             ));
         }
+        if let Some(effort) = &self.reasoning {
+            if effort
+                .effort
+                .as_deref()
+                .is_some_and(|effort| effort.trim().is_empty())
+            {
+                return Err(GatewayError::bad_request(
+                    "`reasoning.effort` must not be empty",
+                ));
+            }
+        }
+        if let Some(text) = &self.text {
+            if let Some(format) = &text.format {
+                if format.kind != "text" {
+                    return Err(GatewayError::bad_request(format!(
+                        "unsupported `text.format.type` `{}`; only `text` is supported",
+                        format.kind
+                    )));
+                }
+            }
+        }
         if let Some(temperature) = self.temperature {
             if !(0.0..=2.0).contains(&temperature) {
                 return Err(GatewayError::bad_request(
@@ -318,11 +425,10 @@ impl WireRequest for ResponsesRequest {
                 if tool.name.trim().is_empty() {
                     return Err(GatewayError::bad_request("tool name is required"));
                 }
-                if tool.strict == Some(true) {
-                    return Err(GatewayError::bad_request(
-                        "`strict` tool schemas are not supported",
-                    ));
-                }
+                // `strict` only tightens upstream schema adherence. The
+                // gateway forwards `parameters` verbatim, so accepting it
+                // cannot change what the model may emit — unlike `text.format`
+                // it is not a posture the gateway has to honour itself.
             }
         }
         if matches!(self.tool_choice, Some(ResponsesToolChoice::Named { .. }))
@@ -393,6 +499,14 @@ impl WireRequest for ResponsesRequest {
             .map(str::trim)
             .filter(|user| !user.is_empty())
             .map(str::to_string)
+            .or_else(|| {
+                // Qoder's agent SDK sets `prompt_cache_key` to its session id.
+                self.prompt_cache_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                    .map(str::to_string)
+            })
     }
 
     fn to_chat_request(
@@ -469,6 +583,53 @@ impl WireRequest for ResponsesRequest {
                                 output_text(output)?,
                             )));
                         }
+                        // Replayed reasoning items (Qoder with a preserved
+                        // thinking trace). Only plain summary/reasoning text
+                        // can be replayed; `encrypted_content` is opaque and
+                        // dropped.
+                        "reasoning" => {
+                            let mut summary = String::new();
+                            for parts in [
+                                item.summary.as_ref(),
+                                item.content.as_ref().and_then(|value| match value {
+                                    Value::Array(parts) => Some(parts),
+                                    _ => None,
+                                }),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                for part in parts {
+                                    let kind = part
+                                        .get("type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("summary_text");
+                                    if kind != "summary_text" && kind != "reasoning_text" {
+                                        continue;
+                                    }
+                                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                        summary.push_str(text);
+                                    }
+                                }
+                            }
+                            if summary.trim().is_empty() {
+                                continue;
+                            }
+                            match messages.last_mut() {
+                                Some(message)
+                                    if message.role == MessageRole::Assistant
+                                        && message.content.iter().all(|block| {
+                                            matches!(block, ContentBlock::Reasoning { .. })
+                                        }) =>
+                                {
+                                    message.content.push(ContentBlock::reasoning(summary));
+                                }
+                                _ => messages.push(ChatMessage::new(
+                                    MessageRole::Assistant,
+                                    vec![ContentBlock::reasoning(summary)],
+                                )),
+                            }
+                        }
                         other => {
                             return Err(GatewayError::bad_request(format!(
                                 "unsupported input item type `{other}`"
@@ -495,8 +656,8 @@ impl WireRequest for ResponsesRequest {
             top_p: self.top_p,
             stop: Vec::new(),
             stream: self.streaming(),
-            enable_thinking: None,
-            reasoning_effort: None,
+            enable_thinking: self.reasoning_effort().map(|effort| effort != "none"),
+            reasoning_effort: self.reasoning_effort(),
             metadata: self
                 .metadata
                 .clone()

@@ -153,6 +153,16 @@ async fn every_model_call_carries_the_identity_headers() {
         sent.header("x-app-version"),
         Some(super::region::DEFAULT_APP_VERSION)
     );
+    // GET header family the official client sends (Charles trace): x-os-type,
+    // x-runtime-env; and NO bearer/x-platform/x-arch/x-source on GETs.
+    assert_eq!(sent.header("x-os-type"), Some("Windows"));
+    assert_eq!(sent.header("x-runtime-env"), Some(""));
+    assert!(sent.header("authorization").is_some()); // product bearer still sent
+    assert!(sent.header("x-platform").is_none());
+    assert!(sent.header("x-arch").is_none());
+    assert!(sent.header("x-source").is_none());
+    // user id comes from the JWT claim; the test token has no userId, so absent.
+    assert!(sent.header("x-user-id").is_none());
 }
 
 #[tokio::test]
@@ -186,6 +196,18 @@ async fn a_chat_call_is_signed_over_the_exact_body_bytes() {
     let signature = sent.header("x-superagent-signature").expect("signature");
     assert_eq!(signature.len(), 64, "hex sha256");
     assert_eq!(signature, expected_signature(sent));
+    // Trace-accurate chat header family (Charles 3.2.0-rc.3, session 120).
+    assert_eq!(sent.header("user-agent"), Some("super-agent/1.0"));
+    assert!(sent.header("x-session-id").is_some());
+    assert!(sent.header("x-request-id").is_some());
+    assert!(sent.header("x-message-id").is_some());
+    assert_eq!(sent.header("x-teleai-client-type"), Some("desktop"));
+    assert_eq!(sent.header("x-teleai-run-unit-type"), Some("agent_loop"));
+    assert!(sent.header("x-teleai-query-id").is_some());
+    assert!(sent.header("x-teleai-root-session-id").is_some());
+    assert!(sent.header("x-teleai-upstream-request-id").is_some());
+    assert_eq!(sent.header("x-device-os"), Some("Windows"));
+    assert!(sent.header("x-device-os-version").is_some());
 }
 
 #[tokio::test]
@@ -384,4 +406,25 @@ async fn a_json_error_returned_with_200_never_becomes_a_stream() {
         Ok(_) => panic!("a JSON error body must not become a stream"),
         Err(error) => assert_eq!(error.kind, ErrorKind::AuthExpired),
     }
+}
+
+/// A directory-external alias (`chat-lite` / `chat-nano`) must never be served,
+/// even if a caller names it directly; the request must not reach the network.
+#[tokio::test]
+async fn a_directory_external_model_is_refused_without_a_request() {
+    let server = spawn_server(|_: &Recorded| Reply::json(200, "{}")).await;
+    let provider = provider(&server.base_url);
+    let request = ChatRequest::new(
+        "chat-lite",
+        vec![ChatMessage::new(
+            MessageRole::User,
+            vec![ContentBlock::text("hi")],
+        )],
+    );
+    let error = provider
+        .chat(&credential(), request)
+        .await
+        .expect_err("refused");
+    assert_eq!(error.kind, ErrorKind::ModelUnavailable);
+    assert!(server.requests().is_empty(), "must not hit the upstream");
 }

@@ -128,3 +128,34 @@ OpenAI:    POST {base_url}/v1/chat/completions
 
 > 说明：桌面端本地的 `127.0.0.1:59411` 代理按会话注入一次性令牌，不可外部复用；
 > 网关直接走 MaaS 主机，不依赖本地代理。
+
+## 6. 浏览器授权（不装客户端也能登录，0.2.111，2026-12-09）
+
+桌面客户端的登录是**公开客户端 PKCE**：`client_id=qwenwork-desktop-app`
+（discovery 里 `token_endpoint_auth_methods_supported` 含 `none`，无需 secret），
+回调固定为 `http://127.0.0.1:<任意端口>/oauth/callback`。PolyGate 现在**自己跑这套流程**，
+不再依赖 `auth-v2.dat` 或 `tools/qwenwork-extract.js`：
+
+- `POST /admin/api/auth/qwenwork/start` → 生成 PKCE verifier/challenge 与 32 字节
+  `state`，返回 `authorize_url`（`https://qwenwork.cn/oauth2/auth?…`）。
+- 浏览器登录后停在 `http://127.0.0.1:<port>/oauth/callback?code=…&state=…`；网关不在
+  这台机器上，所以把**地址栏链接粘回面板**（与 CodeArts 同构）：
+  `POST /admin/api/auth/qwenwork/{flow_id}/complete {url}`。
+- 网关校验 `state` 一致后，`POST /oauth2/auth/token`（先试 `/auth/oauth/token`，再回退
+  `/oauth2/token`）用 `code_verifier` 换回 `access_token`/`refresh_token`，交给
+  `persist_qwenwork_session` 落库；令牌绝不回显。
+
+**回调白名单实测**（2026-12-09，live）：
+
+| redirect_uri | 结果 |
+| --- | --- |
+| `http://127.0.0.1:45678/oauth/callback` | 302 `/biz/signin`（接受，任意端口） |
+| `http://127.0.0.1:45678/x` | `invalid_request`（路径写死为 `/oauth/callback`） |
+| `http://localhost:23534/oauth/callback` | `invalid_request`（host 必须是字面 `127.0.0.1`） |
+| `https://evil.example.com/...` | `invalid_request`（非回环拒绝） |
+
+`state` 短于 8 字符会被上游判 `invalid_state`，所以生成的 `state` 是 32 字节 base64url。
+
+代码：`src/providers/qwenwork/login.rs`（begin / code_from_callback / exchange）、
+`src/admin/auth/qwenwork.rs`（flow 生命周期，复用 `auth_flows` 单槽表）。
+测试：登录模块 6 条、flow 1 条、`/admin/api` 端到端 2 条（真换票 + 真落库 + 不泄漏）。

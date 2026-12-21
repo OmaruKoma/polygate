@@ -10,10 +10,19 @@
 //! * `upstream_error` (HTTP 502) — the model's own upstream is unreachable (e.g.
 //!   the `gpt-6` family points at an internal `tp.sdns.baidu.com` this account
 //!   cannot reach);
-//! * `401` / `403` — dead or expired bearer.
+//! * `model_access_denied` (HTTP **403**) — measured 2026-12-17: the models
+//!   `deepseek-v41-flash` / `glm-53*` / `glm-54` / `minimax-m4` answer this for
+//!   an account whose bearer is perfectly valid (`/models` 200, other models
+//!   200). It is a **per-model plan gate**, not a dead credential, so it must
+//!   never blame the account;
+//! * `401` — dead or expired bearer (`Incorrect API Key`); the only status that
+//!   proves the token itself is gone.
 //!
-//! A `model` rejection is never an account problem, so `400 invalid_request`
-//! and `502 upstream_error` do not mark the credential dead.
+//! A `model` rejection is never an account problem, so `400 invalid_request`,
+//! `403 model_access_denied`, `404` and `502 upstream_error` do not mark the
+//! credential dead. Before 2026-12-17 every 403 was mapped to `AuthExpired`,
+//! which took two healthy accounts out of rotation whenever an alias routed to
+//! a model their plan did not include.
 
 use serde_json::Value;
 
@@ -29,7 +38,12 @@ pub fn classify_http_status(status: u16, body: &str) -> GatewayError {
         .and_then(Value::as_str)
         .unwrap_or_default();
     let kind = match (status, code) {
-        (401 | 403, _) => ErrorKind::AuthExpired,
+        // Bearer itself is rejected (`Incorrect API Key`). The only status that
+        // proves the token is gone; measured 2026-12-17 with a stale seed token.
+        (401, _) => ErrorKind::AuthExpired,
+        // A plan gate on one model, never an account problem. Measured: the
+        // same account answers 200 for `/models` and for other models.
+        (403, _) => ErrorKind::ModelUnavailable,
         (429, _) => ErrorKind::RateLimited,
         (_, "user_rate_limit_exceeded") => ErrorKind::RateLimited,
         (_, "invalid_request") => ErrorKind::BadRequest,
@@ -105,5 +119,24 @@ mod tests {
     #[test]
     fn a_401_is_auth_expired() {
         assert_eq!(classify_http_status(401, "{}").kind, ErrorKind::AuthExpired);
+    }
+
+    #[test]
+    fn a_403_model_access_denied_is_a_model_gate_not_a_dead_bearer() {
+        // Measured 2026-12-17: the same account answers 200 for `/models` and
+        // for other models; only the requesting model is gated.
+        let body = r#"{"error":{"code":"model_access_denied","message":"model_access_denied. 无权访问","type":"invalid_request_error"}}"#;
+        let error = classify_http_status(403, body);
+        assert_eq!(error.kind, ErrorKind::ModelUnavailable);
+        assert!(!error.kind.blames_account());
+    }
+
+    #[test]
+    fn any_403_is_treated_as_a_model_gate() {
+        // A bare 403 (WAF/channel) still must not mark the credential dead.
+        assert_eq!(
+            classify_http_status(403, "{}").kind,
+            ErrorKind::ModelUnavailable
+        );
     }
 }

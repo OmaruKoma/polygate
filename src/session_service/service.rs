@@ -209,6 +209,17 @@ pub struct SessionBindingService {
     policy: LimitPolicy,
     /// CodeArts picks its own policy: its upstream traces sessions for ~60 s.
     codearts: LimitPolicy,
+    /// Per-provider-id minimum start spacing (config
+    /// `scheduler.account_interval_ms`, else `min_account_interval_ms`). Applied
+    /// to whichever provider the account belongs to, so a risk engine that
+    /// watches cadence (Raccoon) is paced without throttling the rest.
+    provider_intervals: std::collections::BTreeMap<String, Duration>,
+    default_interval: Duration,
+    /// Kinds whose requests must not overlap on one account because they share
+    /// an upstream session id. Only CodeArts reuses that id; everything else
+    /// resends full history and must run in parallel (serializing it turned a
+    /// parallel agent's same-session calls into a 4-s-each queue).
+    serialize_kinds: Vec<ProviderKind>,
     ttl: Duration,
     limiter: AccountLimiter,
     gate: SessionGate,
@@ -226,10 +237,26 @@ impl SessionBindingService {
             accounts,
             policy,
             codearts: policy,
+            provider_intervals: Default::default(),
+            default_interval: Duration::ZERO,
+            serialize_kinds: vec![ProviderKind::Codearts],
             ttl: Duration::from_secs(24 * 3600),
             limiter: AccountLimiter::new(policy),
             gate: SessionGate::default(),
         })
+    }
+
+    /// Install the per-provider start spacing (`scheduler.account_interval_ms`
+    /// and its `min_account_interval_ms` fallback). Values are already parsed by
+    /// the caller; unknown provider ids simply never match.
+    pub fn with_provider_intervals(
+        mut self,
+        default_interval: Duration,
+        intervals: std::collections::BTreeMap<String, Duration>,
+    ) -> Self {
+        self.default_interval = default_interval;
+        self.provider_intervals = intervals;
+        self
     }
 
     pub fn with_ttl(mut self, ttl: Duration) -> Self {
@@ -251,7 +278,9 @@ impl SessionBindingService {
     /// The 3-starts-per-60 s window is a CodeArts fact (upstream sessions
     /// linger); applying it to every provider queued the fourth request for
     /// ~50 s. Other providers keep the operator's concurrency, the same queue
-    /// timeout and same-session serialization, but no start window.
+    /// timeout and no start window — and no same-session serialization either:
+    /// only CodeArts reuses one upstream session id, so serializing the rest
+    /// turned a parallel agent's same-session requests into a 4 s-each queue.
     fn policy_for(&self, kind: ProviderKind) -> LimitPolicy {
         match kind {
             ProviderKind::Codearts => self.codearts,
@@ -260,9 +289,27 @@ impl SessionBindingService {
                 window: Duration::ZERO,
                 // Honour the operator-configured per-account concurrency.
                 max_in_flight: usize::MAX,
+                serialize_session: self.serialize_kinds.contains(&kind),
                 ..self.policy
             },
         }
+    }
+
+    /// Override which provider kinds must serialize same-session requests.
+    /// Defaults to CodeArts only (the one kind that reuses an upstream session
+    /// id); the test harness pins it to its streaming stand-in.
+    pub fn with_serialize_kinds(mut self, kinds: Vec<ProviderKind>) -> Self {
+        self.serialize_kinds = kinds;
+        self
+    }
+
+    /// The start spacing for one account: an id-specific override wins, else the
+    /// global default. Zero means "no pacing".
+    fn pacing_for(&self, provider_id: &str) -> Duration {
+        self.provider_intervals
+            .get(provider_id)
+            .copied()
+            .unwrap_or(self.default_interval.max(self.policy.min_interval))
     }
 
     /// Create a binding if none exists for the key. An existing binding is
@@ -378,7 +425,10 @@ impl SessionBindingService {
             return Err(error);
         }
 
-        let policy = self.policy_for(key.kind);
+        let policy = LimitPolicy {
+            min_interval: self.pacing_for(&account.provider),
+            ..self.policy_for(key.kind)
+        };
         let deadline = tokio::time::Instant::now() + policy.queue_timeout;
         let session_guard = if policy.serialize_session {
             Some(self.gate.acquire(&key.gate_key(), deadline).await?)
@@ -429,7 +479,10 @@ impl SessionBindingService {
             return Err(error);
         }
 
-        let policy = self.policy_for(key.kind);
+        let policy = LimitPolicy {
+            min_interval: self.pacing_for(&account.provider),
+            ..self.policy_for(key.kind)
+        };
         let deadline = tokio::time::Instant::now() + policy.queue_timeout;
         let session_guard = if policy.serialize_session {
             Some(self.gate.acquire(&key.gate_key(), deadline).await?)

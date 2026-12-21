@@ -299,6 +299,8 @@ pub async fn persist_trae_session(
         api_host: String::new(),
         machine_id: machine_id.trim().to_string(),
         device_id: device_id.trim().to_string(),
+        device_private_key: String::new(),
+        device_public_key: String::new(),
         enterprise_id: String::new(),
         nickname: String::new(),
         expires_at: 0,
@@ -1184,7 +1186,7 @@ pub async fn upsert_lingxi_credential(
 }
 
 /// Upsert a DuMate account outside the admin surface. The bearer is single
-/// (valid ~18 h); re-importing the same token updates that row instead of
+/// (valid ~24 h measured 2026-12-17); re-importing the same token updates that row instead of
 /// creating a copy. A different bearer (a re-minted token) creates a new row
 /// keyed by its fingerprint.
 pub async fn upsert_dumate_credential(
@@ -1254,6 +1256,271 @@ pub async fn upsert_dumate_credential(
         Some(credential.to_json()),
     );
     request.provider = "dumate-cn".to_string();
+    request.external_id = Some(external_id);
+    request.metadata = metadata;
+    let account = accounts.create(request).await?;
+    accounts
+        .record_auth_status(&account.id, crate::accounts::AuthStatus::Valid, None)
+        .await?;
+    Ok(account)
+}
+
+/// Upsert a Raccoon account outside the admin surface. Identity is
+/// `raccoon:cn:<uid>` when the JWT carries one, so re-importing a rotated token
+/// updates that row instead of creating a duplicate (a duplicate would be run as
+/// two accounts — doubling usage and skirting the per-account throttle). Without
+/// a uid the identity falls back to a short token fingerprint.
+pub async fn upsert_raccoon_credential(
+    accounts: &AccountService,
+    credential: &crate::providers::raccoon::RaccoonCredential,
+    requested_name: Option<&str>,
+) -> Result<Account, GatewayError> {
+    let external_id = if credential.uid.trim().is_empty() {
+        format!(
+            "raccoon:cn:token-{}",
+            session_fingerprint(&credential.access_token)
+        )
+    } else {
+        format!("raccoon:cn:{}", credential.uid)
+    };
+    let requested_name = requested_name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(64).collect::<String>())
+        .unwrap_or_else(|| {
+            let label = if credential.uid.trim().is_empty() {
+                session_fingerprint(&credential.access_token)
+            } else {
+                credential.uid.clone()
+            };
+            format!("Raccoon {label}")
+        });
+    let metadata = json!({
+        "uid": credential.uid.clone(),
+        "realm": "cn",
+        "auth_source": "session-import",
+        "expires_at": credential.expires_at,
+        "refresh_expires_at": credential.refresh_expires_at,
+        "session_capped": credential.session_capped,
+        "renewable": credential.can_refresh(),
+        "device_id": credential.device_id,
+    });
+    let secret = crate::accounts::Credential::from_value(credential.to_json());
+
+    if let Some(existing) = accounts
+        .find_by_external(ProviderKind::Raccoon, Region::Cn, &external_id)
+        .await?
+    {
+        match accounts
+            .credentials()
+            .status(&existing.id)
+            .await?
+            .and_then(|status| status.revision)
+        {
+            Some(revision) => {
+                accounts
+                    .credentials()
+                    .update(&existing.id, &secret, revision)
+                    .await?;
+            }
+            None => {
+                accounts.credentials().save(&existing.id, &secret).await?;
+            }
+        }
+        let updated = accounts
+            .update(
+                &existing.id,
+                AccountUpdate {
+                    name: Some(requested_name),
+                    metadata: Some(metadata),
+                    ..AccountUpdate::default()
+                },
+            )
+            .await?;
+        accounts
+            .record_auth_status(&existing.id, crate::accounts::AuthStatus::Valid, None)
+            .await?;
+        return Ok(updated);
+    }
+
+    let mut request = CreateAccount::new(
+        ProviderKind::Raccoon,
+        Region::Cn,
+        requested_name,
+        Some(secret.to_json().clone()),
+    );
+    request.provider = "raccoon-cn".to_string();
+    request.external_id = Some(external_id);
+    request.metadata = metadata;
+    let account = accounts.create(request).await?;
+    accounts
+        .record_auth_status(&account.id, crate::accounts::AuthStatus::Valid, None)
+        .await?;
+    Ok(account)
+}
+
+/// Upsert a TeleAgent account outside the admin surface (CLI import). Identity
+/// is `teleagent:cn:<tenant>:<sig-tail>` so re-importing a rotated token updates
+/// the row in place. Mirrors `upsert_raccoon_credential` for the CLI path.
+pub async fn upsert_teleagent_credential(
+    accounts: &AccountService,
+    credential: &crate::providers::teleagent::TeleagentCredential,
+    requested_name: Option<&str>,
+) -> Result<Account, GatewayError> {
+    use crate::config::{ProviderKind, Region};
+    let external_id = format!("teleagent:cn:{}", credential.fingerprint());
+    let requested_name = requested_name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(64).collect::<String>())
+        .unwrap_or_else(|| {
+            let tail: String = credential
+                .fingerprint()
+                .chars()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("TeleAgent {tail}")
+        });
+    let tenant = credential
+        .token
+        .split_once(':')
+        .map(|(tenant, _)| tenant.to_string())
+        .unwrap_or_default();
+    let metadata = json!({
+        "realm": "cn",
+        "auth_source": "token-import",
+        "tenant": tenant,
+        "device_id": credential.device_id,
+        "install_id": credential.install_id,
+        "expires_at": credential.token_expiry(),
+    });
+    let secret = crate::accounts::Credential::from_value(credential.to_json());
+
+    if let Some(existing) = accounts
+        .find_by_external(ProviderKind::Teleagent, Region::Cn, &external_id)
+        .await?
+    {
+        match accounts
+            .credentials()
+            .status(&existing.id)
+            .await?
+            .and_then(|status| status.revision)
+        {
+            Some(revision) => {
+                accounts
+                    .credentials()
+                    .update(&existing.id, &secret, revision)
+                    .await?;
+            }
+            None => {
+                accounts.credentials().save(&existing.id, &secret).await?;
+            }
+        }
+        let updated = accounts
+            .update(
+                &existing.id,
+                AccountUpdate {
+                    name: Some(requested_name),
+                    metadata: Some(metadata),
+                    ..AccountUpdate::default()
+                },
+            )
+            .await?;
+        accounts
+            .record_auth_status(&existing.id, crate::accounts::AuthStatus::Valid, None)
+            .await?;
+        return Ok(updated);
+    }
+
+    let mut request = CreateAccount::new(
+        ProviderKind::Teleagent,
+        Region::Cn,
+        requested_name,
+        Some(secret.to_json().clone()),
+    );
+    request.provider = "teleagent-cn".to_string();
+    request.external_id = Some(external_id);
+    request.metadata = metadata;
+    let account = accounts.create(request).await?;
+    accounts
+        .record_auth_status(&account.id, crate::accounts::AuthStatus::Valid, None)
+        .await?;
+    Ok(account)
+}
+
+/// Upsert a Comate account outside the admin surface. The license is the
+/// identity: re-importing the same license updates that row instead of
+/// creating a duplicate.
+pub async fn upsert_comate_credential(
+    accounts: &AccountService,
+    credential: &crate::providers::comate::ComateCredential,
+    requested_name: Option<&str>,
+) -> Result<Account, GatewayError> {
+    let external_id = format!("comate:cn:{}", credential.fingerprint());
+    let requested_name = requested_name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(64).collect::<String>())
+        .unwrap_or_else(|| {
+            if credential.username.is_empty() {
+                format!("Comate {}", credential.fingerprint())
+            } else {
+                format!("Comate {}", credential.username)
+            }
+        });
+    let metadata = json!({
+        "realm": "cn",
+        "auth_source": "license-import",
+    });
+
+    let secret = crate::accounts::Credential::from_value(credential.to_json());
+    if let Some(existing) = accounts
+        .find_by_external(ProviderKind::Comate, Region::Cn, &external_id)
+        .await?
+    {
+        match accounts
+            .credentials()
+            .status(&existing.id)
+            .await?
+            .and_then(|status| status.revision)
+        {
+            Some(revision) => {
+                accounts
+                    .credentials()
+                    .update(&existing.id, &secret, revision)
+                    .await?;
+            }
+            None => {
+                accounts.credentials().save(&existing.id, &secret).await?;
+            }
+        }
+        let updated = accounts
+            .update(
+                &existing.id,
+                AccountUpdate {
+                    name: Some(requested_name),
+                    metadata: Some(metadata),
+                    ..AccountUpdate::default()
+                },
+            )
+            .await?;
+        accounts
+            .record_auth_status(&existing.id, crate::accounts::AuthStatus::Valid, None)
+            .await?;
+        return Ok(updated);
+    }
+
+    let mut request = CreateAccount::new(
+        ProviderKind::Comate,
+        Region::Cn,
+        requested_name,
+        Some(credential.to_json()),
+    );
+    request.provider = "comate-cn".to_string();
     request.external_id = Some(external_id);
     request.metadata = metadata;
     let account = accounts.create(request).await?;

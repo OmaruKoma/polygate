@@ -25,6 +25,9 @@ pub struct TeleagentCredential {
     pub device_id: String,
     pub install_id: String,
     pub app_version: String,
+    /// JWT `userId` (the numeric account id), for the 3.2.0 `X-User-Id` header.
+    /// Empty when the token does not carry it.
+    pub user_id: String,
 }
 
 impl fmt::Debug for TeleagentCredential {
@@ -34,6 +37,7 @@ impl fmt::Debug for TeleagentCredential {
             .field("device_id", &self.device_id)
             .field("install_id", &self.install_id)
             .field("app_version", &self.app_version)
+            .field("user_id", &self.user_id)
             .finish()
     }
 }
@@ -71,11 +75,26 @@ impl TeleagentCredential {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| region::DEFAULT_APP_VERSION.to_string());
+        let user_id = first_string(value, &["user_id", "userId"])
+            .or_else(|| jwt_claim_str(&token, &["userId", "sub"]))
+            .unwrap_or_default();
         Ok(Self {
             token,
             device_id: first_string(value, &["device_id", "deviceId"]).unwrap_or_default(),
             install_id: first_string(value, &["install_id", "installId"]).unwrap_or_default(),
             app_version,
+            user_id,
+        })
+    }
+
+    /// Serialize back to the credential JSON the store holds.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "token": self.token,
+            "device_id": self.device_id,
+            "install_id": self.install_id,
+            "app_version": self.app_version,
+            "user_id": self.user_id,
         })
     }
 
@@ -108,6 +127,23 @@ impl TeleagentCredential {
         let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         value.get("exp").and_then(serde_json::Value::as_i64)
     }
+}
+
+/// Read the first present string claim from the JWT payload (advisory only).
+fn jwt_claim_str(token: &str, keys: &[&str]) -> Option<String> {
+    let jwt = token.split_once(':').map(|(_, jwt)| jwt).unwrap_or(token);
+    let payload = jwt.split('.').nth(1)?;
+    let bytes = base64url_decode(payload)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    for key in keys {
+        if let Some(text) = value.get(*key).and_then(serde_json::Value::as_str) {
+            return Some(text.to_string());
+        }
+        if let Some(num) = value.get(*key).and_then(serde_json::Value::as_i64) {
+            return Some(num.to_string());
+        }
+    }
+    None
 }
 
 /// Minimal base64url decode (JWT segments are unpadded).
@@ -157,6 +193,16 @@ mod tests {
         assert_eq!(parsed.app_version, region::DEFAULT_APP_VERSION);
         assert_eq!(parsed.device_id, "d1");
         assert_eq!(parsed.fingerprint(), "Em9xR4:ccc");
+    }
+
+    #[test]
+    fn the_user_id_is_read_from_the_jwt_claim() {
+        // base64url({"userId":"2123031986874793984"})
+        let payload = "eyJ1c2VySWQiOiIyMTIzMDMxOTg2ODc0NzkzOTg0In0";
+        let token = format!("Em9xR4:a.{payload}.c");
+        let credential = Credential::from_value(json!({ "token": token }));
+        let parsed = TeleagentCredential::from_credential(&credential).expect("credential");
+        assert_eq!(parsed.user_id, "2123031986874793984");
     }
 
     #[test]

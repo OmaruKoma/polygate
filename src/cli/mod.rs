@@ -61,11 +61,43 @@ pub enum Command {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Import a Raccoon (商汤小浣熊) browser session (`xhx_token`) without the
+    /// admin panel. Accepts the JSON written by `tools/raccoon-extract.js`
+    /// (`token` / `access_token` / a whole Cookie) or a bare token file.
+    ImportRaccoon {
+        /// File containing the Raccoon token (`key=value` / JSON / bare token).
+        #[arg(long, value_name = "PATH")]
+        seed_file: PathBuf,
+        /// Account name shown in the admin panel.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Import a TeleAgent (中国电信星辰) `<tenant>:<JWT>` login token without the
+    /// admin panel. Seed keys: token (required), device_id, install_id,
+    /// app_version (default 3.2.0-rc.3). The token is ~7 days.
+    ImportTeleagent {
+        /// File containing the TeleAgent seed (`key=value` lines).
+        #[arg(long, value_name = "PATH")]
+        seed_file: PathBuf,
+        /// Account name shown in the admin panel.
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Import a DuMate gateway bearer (`key=value` seed) without the admin
     /// panel. The token is read from a file so it never appears in the process
     /// list. The bearer is valid ~18 h; re-import after it expires.
     ImportDumate {
         /// File containing the DuMate seed (`access_token=` / `account_id=` …).
+        #[arg(long, value_name = "PATH")]
+        seed_file: PathBuf,
+        /// Account name shown in the admin panel.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Import a Comate license (`key=value` seed) without the admin panel.
+    /// The license is the desktop login id (`baidu.comate.license`).
+    ImportComate {
+        /// File containing the Comate seed (`license=` / `username=` …).
         #[arg(long, value_name = "PATH")]
         seed_file: PathBuf,
         /// Account name shown in the admin panel.
@@ -139,6 +171,32 @@ pub async fn execute(cli: Cli) -> Result<(), GatewayError> {
             );
             Ok(())
         }
+        Command::ImportTeleagent { seed_file, name } => {
+            let config = Config::load(cli.config.as_deref(), cli.data_dir)?;
+            init_logging(&config.logging.level);
+            config.prepare_dirs()?;
+            let seed = std::fs::read_to_string(&seed_file).map_err(|_| {
+                GatewayError::config(format!(
+                    "cannot read the TeleAgent seed file at {}",
+                    seed_file.display()
+                ))
+            })?;
+            let credential = teleagent_credential_from_seed(&seed)?;
+            let secret_box = std::sync::Arc::new(SecretBox::from_env_or_file(&config.data_dir)?);
+            let storage = std::sync::Arc::new(
+                Storage::open_url(&config.database.url, config.database.max_connections).await?,
+            );
+            let accounts = AccountService::new((*storage).clone(), secret_box);
+            let account =
+                crate::admin::upsert_teleagent_credential(&accounts, &credential, name.as_deref())
+                    .await?;
+            println!(
+                "imported {} ({}) note: TeleAgent token lasts ~7 days, re-import after expiry",
+                account.name,
+                account.external_id.as_deref().unwrap_or("-"),
+            );
+            Ok(())
+        }
         Command::ImportDumate { seed_file, name } => {
             let config = Config::load(cli.config.as_deref(), cli.data_dir)?;
             init_logging(&config.logging.level);
@@ -190,6 +248,109 @@ pub async fn execute(cli: Cli) -> Result<(), GatewayError> {
             );
             Ok(())
         }
+        Command::ImportComate { seed_file, name } => {
+            let config = Config::load(cli.config.as_deref(), cli.data_dir)?;
+            init_logging(&config.logging.level);
+            config.prepare_dirs()?;
+            let seed = std::fs::read_to_string(&seed_file).map_err(|_| {
+                GatewayError::config(format!(
+                    "cannot read the Comate seed file at {}",
+                    seed_file.display()
+                ))
+            })?;
+            let credential = crate::providers::comate::ComateCredential::from_seed(&seed)?;
+            let secret_box = std::sync::Arc::new(SecretBox::from_env_or_file(&config.data_dir)?);
+            let storage = std::sync::Arc::new(
+                Storage::open_url(&config.database.url, config.database.max_connections).await?,
+            );
+            let accounts = AccountService::new((*storage).clone(), secret_box);
+            // Probe the catalogue before storing so a dead license never lands.
+            let provider = crate::providers::comate::ComateProvider::new(
+                "comate-cn",
+                crate::config::Region::Cn,
+                crate::config::Verification::Experimental,
+                reqwest::Client::new(),
+            );
+            let candidate = crate::accounts::Credential::from_value(credential.to_json());
+            let models = crate::providers::Provider::list_models(&provider, &candidate).await?;
+            let account =
+                crate::admin::upsert_comate_credential(&accounts, &credential, name.as_deref())
+                    .await?;
+            println!(
+                "imported {} ({}) models={} note: Ask-mode chat; tools are prompt-projected",
+                account.name,
+                account.external_id.as_deref().unwrap_or("-"),
+                models.len()
+            );
+            Ok(())
+        }
+        Command::ImportRaccoon { seed_file, name } => {
+            let config = Config::load(cli.config.as_deref(), cli.data_dir)?;
+            init_logging(&config.logging.level);
+            config.prepare_dirs()?;
+            let seed = std::fs::read_to_string(&seed_file).map_err(|_| {
+                GatewayError::config(format!(
+                    "cannot read the Raccoon seed file at {}",
+                    seed_file.display()
+                ))
+            })?;
+            let credential = raccoon_credential_from_seed(&seed)?;
+            // Learn the device this session is actually bound to and persist it,
+            // so chats reuse the real identity instead of a synthesized one (a
+            // synthetic device is risk code 200109). Read-only probe; on failure
+            // the device stays unknown and the derived fallback is used.
+            let credential = {
+                let http = crate::providers::raccoon::RaccoonHttp::new(reqwest::Client::new());
+                match http.visit(&credential).await {
+                    Ok(value) => {
+                        let (device, session) =
+                            crate::providers::raccoon::credential::trusted_device(&value);
+                        credential.with_device(device, session)
+                    }
+                    Err(_) => credential,
+                }
+            };
+            let secret_box = std::sync::Arc::new(SecretBox::from_env_or_file(&config.data_dir)?);
+            let storage = std::sync::Arc::new(
+                Storage::open_url(&config.database.url, config.database.max_connections).await?,
+            );
+            let accounts = AccountService::new((*storage).clone(), secret_box);
+            let account =
+                crate::admin::upsert_raccoon_credential(&accounts, &credential, name.as_deref())
+                    .await?;
+            // Prime the points ledger so the account list shows the balance.
+            let quota = match accounts.credentials().load(&account.id).await {
+                Ok(Some(stored)) => {
+                    let provider = crate::providers::raccoon::RaccoonProvider::new(
+                        "raccoon-cn",
+                        crate::config::Region::Cn,
+                        crate::config::Verification::Experimental,
+                        reqwest::Client::new(),
+                    );
+                    match crate::providers::Provider::quota(&provider, &stored).await {
+                        Ok(mut snapshot) => {
+                            snapshot.account_id = account.id.clone();
+                            storage.quota().save(&snapshot).await?;
+                            format!("remaining={:?}", snapshot.remaining)
+                        }
+                        Err(error) => format!("probe failed: {}", error.message),
+                    }
+                }
+                _ => "not probed".to_string(),
+            };
+            println!(
+                "imported {} ({}) quota: {} note: {}",
+                account.name,
+                account.external_id.as_deref().unwrap_or("-"),
+                quota,
+                if credential.can_refresh() {
+                    "desktop pair stored; it rotates itself until the IAM session ends (~30 days)"
+                } else {
+                    "browser JWT only; re-import when it expires (~30 days)"
+                }
+            );
+            Ok(())
+        }
         Command::Serve => {
             let config = Config::load(cli.config.as_deref(), cli.data_dir)?;
             init_logging(&config.logging.level);
@@ -203,6 +364,56 @@ pub async fn execute(cli: Cli) -> Result<(), GatewayError> {
             gateway.serve(shutdown_signal()).await
         }
     }
+}
+
+/// Accept the extractor's JSON object, `key=value` lines, or a bare token.
+/// Parse a TeleAgent seed (`key=value` lines): token (required), device_id,
+/// install_id, app_version. Comments/unknown keys ignored.
+fn teleagent_credential_from_seed(
+    seed: &str,
+) -> Result<crate::providers::teleagent::TeleagentCredential, GatewayError> {
+    let mut map = serde_json::Map::new();
+    for line in seed.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            map.insert(key.trim().to_string(), serde_json::json!(value.trim()));
+        }
+    }
+    let credential = crate::accounts::Credential::from_value(serde_json::Value::Object(map));
+    crate::providers::teleagent::TeleagentCredential::from_credential(&credential)
+}
+
+fn raccoon_credential_from_seed(
+    seed: &str,
+) -> Result<crate::providers::raccoon::RaccoonCredential, GatewayError> {
+    let trimmed = seed.trim();
+    if trimmed.starts_with('{') {
+        let value: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|_| GatewayError::config("Raccoon seed JSON is not valid"))?;
+        return crate::providers::raccoon::RaccoonCredential::from_value(&value);
+    }
+    let mut object = serde_json::Map::new();
+    let mut bare = None;
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match line.split_once('=') {
+            Some((key, value)) => {
+                object.insert(key.trim().to_string(), serde_json::json!(value.trim()));
+            }
+            None => bare = Some(line.to_string()),
+        }
+    }
+    if object.is_empty() {
+        let token = bare.unwrap_or_else(|| trimmed.to_string());
+        object.insert("token".to_string(), serde_json::json!(token));
+    }
+    crate::providers::raccoon::RaccoonCredential::from_value(&serde_json::Value::Object(object))
 }
 
 fn init_logging(level: &str) {

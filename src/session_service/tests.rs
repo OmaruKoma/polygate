@@ -32,6 +32,7 @@ fn policy() -> LimitPolicy {
         window: Duration::ZERO,
         queue_timeout: Duration::from_secs(3600),
         serialize_session: false,
+        min_interval: std::time::Duration::ZERO,
     }
 }
 
@@ -530,6 +531,7 @@ fn limited_policy(
         window: Duration::ZERO,
         queue_timeout,
         serialize_session,
+        min_interval: Duration::ZERO,
     }
 }
 
@@ -872,6 +874,7 @@ async fn dropping_a_lease_releases_account_and_session_permits() {
         window: Duration::ZERO,
         queue_timeout: Duration::from_secs(5),
         serialize_session: true,
+        min_interval: std::time::Duration::ZERO,
     })
     .await;
     fixture.account("alpha").await;
@@ -1252,7 +1255,7 @@ async fn open_excluding_rebinds_and_never_reuses_the_upstream_id() {
     router.finish(first).await;
 
     let second = router
-        .open_excluding(key("client-1"), std::slice::from_ref(&primary))
+        .open_excluding(key("client-1"), std::slice::from_ref(&primary), None)
         .await
         .expect("failover open");
     assert_ne!(second.account_id(), primary);
@@ -1339,7 +1342,7 @@ async fn an_affine_open_keeps_the_same_account_and_invents_no_upstream_id() {
     let router = scheduled_router(&fixture, round_robin());
 
     let first = router
-        .open_affine(affine_key("task-1"), &[])
+        .open_affine(affine_key("task-1"), &[], None)
         .await
         .expect("first open");
     let owner = first.account_id().to_string();
@@ -1363,7 +1366,7 @@ async fn an_affine_open_keeps_the_same_account_and_invents_no_upstream_id() {
 
     for _ in 0..3 {
         let lease = router
-            .open_affine(affine_key("task-1"), &[])
+            .open_affine(affine_key("task-1"), &[], None)
             .await
             .expect("repeat open");
         assert_eq!(lease.account_id(), owner, "the binding must not rotate");
@@ -1373,7 +1376,7 @@ async fn an_affine_open_keeps_the_same_account_and_invents_no_upstream_id() {
 
     // A different conversation still spreads across the pool.
     let other = router
-        .open_affine(affine_key("task-2"), &[])
+        .open_affine(affine_key("task-2"), &[], None)
         .await
         .expect("other task");
     router.finish(other).await;
@@ -1391,7 +1394,7 @@ async fn a_pin_on_a_disabled_account_is_dropped() {
     let router = scheduled_router(&fixture, round_robin());
 
     let first = router
-        .open_affine(affine_key("disabled-pin"), &[])
+        .open_affine(affine_key("disabled-pin"), &[], None)
         .await
         .expect("first open");
     let owner = first.account_id().to_string();
@@ -1406,7 +1409,7 @@ async fn a_pin_on_a_disabled_account_is_dropped() {
     // Disabling an exhausted account must release the pin, otherwise the
     // conversation stays on an account the scheduler would never pick.
     let next = router
-        .open_affine(affine_key("disabled-pin"), &[])
+        .open_affine(affine_key("disabled-pin"), &[], None)
         .await
         .expect("open after disable");
     let replacement = next.account_id().to_string();
@@ -1415,7 +1418,7 @@ async fn a_pin_on_a_disabled_account_is_dropped() {
 
     // The replacement is now the pin.
     let repeat = router
-        .open_affine(affine_key("disabled-pin"), &[])
+        .open_affine(affine_key("disabled-pin"), &[], None)
         .await
         .expect("repeat open");
     assert_eq!(repeat.account_id(), replacement);
@@ -1443,7 +1446,7 @@ async fn a_pin_on_a_cooling_account_is_dropped() {
     );
 
     let first = router
-        .open_affine(affine_key("cooling-pin"), &[])
+        .open_affine(affine_key("cooling-pin"), &[], None)
         .await
         .expect("first open");
     let owner = first.account_id().to_string();
@@ -1453,11 +1456,58 @@ async fn a_pin_on_a_cooling_account_is_dropped() {
 
     // The scheduler now refuses this account; the pin must not bypass it.
     let next = router
-        .open_affine(affine_key("cooling-pin"), &[])
+        .open_affine(affine_key("cooling-pin"), &[], None)
         .await
         .expect("open after cooldown");
     assert_ne!(next.account_id(), owner);
     router.finish(next).await;
+}
+
+#[tokio::test]
+async fn a_pin_parked_for_one_model_is_rebound() {
+    let fixture = Fixture::memory().await;
+    fixture
+        .account_in(ProviderKind::Qoder, Region::Cn, "alpha")
+        .await;
+    fixture
+        .account_in(ProviderKind::Qoder, Region::Cn, "beta")
+        .await;
+    let router = scheduled_router(&fixture, SchedulerConfig::default());
+
+    let first = router
+        .open_affine(affine_key("model-pin"), &[], Some("glm-53"))
+        .await
+        .expect("first open");
+    let owner = first.account_id().to_string();
+    // The account is parked for this model only, with a retry hint that never
+    // touches the other model.
+    router.scheduler().release_with_retry(
+        &owner,
+        Some(ErrorKind::RateLimited),
+        Some(600),
+        Some("glm-53"),
+    );
+    router.finish(first).await;
+
+    // Same model: the pin must move to the other account.
+    let moved = router
+        .open_affine(affine_key("model-pin"), &[], Some("glm-53"))
+        .await
+        .expect("open after model cooldown");
+    assert_ne!(moved.account_id(), owner);
+    let replacement = moved.account_id().to_string();
+    router.finish(moved).await;
+
+    // Another model: the account is not parked for it, so selection is free.
+    let other = router
+        .open_affine(affine_key("model-pin"), &[], Some("deepseek-v4-pro"))
+        .await
+        .expect("open for another model");
+    assert!(
+        other.account_id() == owner || other.account_id() == replacement,
+        "both accounts stay usable for the other model"
+    );
+    router.finish(other).await;
 }
 
 #[tokio::test]
@@ -1472,7 +1522,7 @@ async fn a_pin_on_an_exhausted_quota_is_dropped() {
     let router = scheduled_router(&fixture, round_robin());
 
     let first = router
-        .open_affine(affine_key("quota-pin"), &[])
+        .open_affine(affine_key("quota-pin"), &[], None)
         .await
         .expect("first open");
     let owner = first.account_id().to_string();
@@ -1497,9 +1547,69 @@ async fn a_pin_on_an_exhausted_quota_is_dropped() {
         .expect("save quota");
 
     let next = router
-        .open_affine(affine_key("quota-pin"), &[])
+        .open_affine(affine_key("quota-pin"), &[], None)
         .await
         .expect("open after exhaustion");
     assert_ne!(next.account_id(), owner);
     router.finish(next).await;
+}
+
+#[tokio::test]
+async fn a_min_interval_paces_two_starts_on_the_same_account() {
+    // 120 ms spacing: two independent sessions must not both start immediately.
+    let mut policy = limited_policy(4, Duration::from_secs(5), false);
+    policy.min_interval = Duration::from_millis(120);
+    let fixture = Fixture::memory_with(policy).await;
+    let alpha = fixture.account("alpha").await;
+    let first_key = key("paced-1");
+    let second_key = key("paced-2");
+    fixture
+        .service
+        .bind_if_absent(&first_key, &alpha.id, None)
+        .await
+        .expect("a");
+    fixture
+        .service
+        .bind_if_absent(&second_key, &alpha.id, None)
+        .await
+        .expect("b");
+
+    let first = fixture.service.acquire(&first_key).await.expect("first");
+    drop(first);
+    let started = std::time::Instant::now();
+    let second = fixture.service.acquire(&second_key).await.expect("second");
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(100),
+        "second start must be paced, waited {waited:?}"
+    );
+    drop(second);
+}
+
+#[tokio::test]
+async fn same_session_requests_run_in_parallel_without_codearts() {
+    // Only CodeArts reuses an upstream session id; for every other kind two
+    // requests on one session must not queue behind each other. A 250 ms
+    // interval between starts proves they overlap (the second does not wait).
+    let fixture = Fixture::memory_with(limited_policy(4, Duration::from_secs(5), false)).await;
+    let alpha = fixture.account("alpha").await;
+    let shared = key("parallel-session");
+    fixture
+        .service
+        .bind_if_absent(&shared, &alpha.id, None)
+        .await
+        .expect("bind");
+
+    let first = fixture.service.acquire(&shared).await.expect("first");
+    let service = fixture.service.clone();
+    let held = tokio::time::timeout(
+        Duration::from_millis(250),
+        tokio::spawn(async move { service.acquire(&shared).await }),
+    )
+    .await
+    .expect("second request must not wait for the first")
+    .expect("task");
+    assert!(held.is_ok(), "second acquire succeeded while first is held");
+    drop(first);
+    drop(held);
 }

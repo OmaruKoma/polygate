@@ -5,8 +5,9 @@
 //! projection: text, tool calls, tool results and the usual sampling knobs.
 //!
 //! Deliberate omissions:
-//! * no `enable_thinking` / `/no_think` injection — that is a client behaviour,
-//!   not a gateway default;
+//! * a caller's explicit thinking intent is forwarded (off spellings ->
+//!   `thinking.disabled`, a tier -> `reasoning_effort`); nothing is injected when
+//!   the caller says nothing;
 //! * assistant `reasoning_content` is observed on responses and never sent back
 //!   as an input field;
 //! * `developer` messages are sent unchanged (the upstream accepts them).
@@ -52,7 +53,38 @@ pub fn build_body(request: &ChatRequest, stream: bool) -> Result<Value, GatewayE
     if !request.stop.is_empty() {
         body.insert("stop".into(), json!(request.stop));
     }
+    apply_thinking(&mut body, request);
     Ok(Value::Object(body))
+}
+/// Spellings a caller may use to mean "do not think".
+const THINKING_OFF_SPELLINGS: [&str; 5] = ["off", "none", "disabled", "false", "0"];
+
+fn apply_thinking(body: &mut Map<String, Value>, request: &ChatRequest) {
+    let effort = request
+        .reasoning_effort
+        .as_deref()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    if let Some(effort) = effort {
+        if THINKING_OFF_SPELLINGS.contains(&effort.as_str()) {
+            body.insert("thinking".into(), json!({"type": "disabled"}));
+            body.insert("enable_thinking".into(), json!(false));
+        } else {
+            body.insert("reasoning_effort".into(), json!(effort));
+            body.insert("enable_thinking".into(), json!(true));
+        }
+        return;
+    }
+    match request.enable_thinking {
+        Some(false) => {
+            body.insert("thinking".into(), json!({"type": "disabled"}));
+            body.insert("enable_thinking".into(), json!(false));
+        }
+        Some(true) => {
+            body.insert("enable_thinking".into(), json!(true));
+        }
+        None => {}
+    }
 }
 
 fn messages_to_upstream(messages: &[ChatMessage]) -> Result<Vec<Value>, GatewayError> {
@@ -236,6 +268,7 @@ pub fn parse_response(
         message: ChatMessage::new(MessageRole::Assistant, content),
         finish_reason: finish,
         usage,
+        real_model: None,
         created_at: chrono::Utc::now(),
     })
 }
@@ -339,5 +372,41 @@ mod tests {
     fn a_response_without_choices_is_an_upstream_error() {
         let error = parse_response("id".into(), "m", &json!({"choices": []})).expect_err("empty");
         assert_eq!(error.kind, crate::error::ErrorKind::UpstreamServer);
+    }
+
+    fn thinking_req() -> ChatRequest {
+        ChatRequest::new(
+            "m",
+            vec![ChatMessage::new(
+                MessageRole::User,
+                vec![ContentBlock::text("hi")],
+            )],
+        )
+    }
+
+    #[test]
+    fn an_off_effort_maps_to_the_disabled_pair() {
+        let mut request = thinking_req();
+        request.reasoning_effort = Some("none".into());
+        let body = build_body(&request, false).expect("body");
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert_eq!(body["enable_thinking"], false);
+    }
+
+    #[test]
+    fn a_tier_is_forwarded_and_enables_thinking() {
+        let mut request = thinking_req();
+        request.reasoning_effort = Some("High".into());
+        let body = build_body(&request, false).expect("body");
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["enable_thinking"], true);
+    }
+
+    #[test]
+    fn silence_injects_nothing() {
+        let body = build_body(&thinking_req(), false).expect("body");
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("enable_thinking").is_none());
+        assert!(body.get("reasoning_effort").is_none());
     }
 }

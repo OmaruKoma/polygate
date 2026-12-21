@@ -24,7 +24,16 @@ use super::credential::TeleagentCredential;
 use super::region;
 use super::signer;
 
-const CLIENT_UA: &str = concat!("polygate/", env!("CARGO_PKG_VERSION"));
+/// The real client sends `super-agent/1.0` on chat; matching it is trivial and
+/// avoids any future UA check.
+const CLIENT_UA: &str = "super-agent/1.0";
+/// `x-teleai-run-unit-type` for a model turn (the client sends `agent_loop` for
+/// streaming turns and `title_generation` for the title helper; a gateway chat
+/// turn is the former).
+const RUN_UNIT_TYPE: &str = "agent_loop";
+/// Reported `x-os-version`. The client logs the real Windows build; the upstream
+/// does not validate it, so a stable plausible value is fine.
+const OS_VERSION: &str = "10.0.19041";
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
@@ -92,6 +101,23 @@ impl TeleagentHttp {
             HeaderValue::from_str(accept).unwrap_or_else(|_| HeaderValue::from_static("*/*")),
         );
         headers.insert(USER_AGENT, HeaderValue::from_static(CLIENT_UA));
+        // The GET header family the official client sends (Charles trace 2026-12-06,
+        // sessions 38/41/45): x-os-type / x-runtime-env / x-device-os* plus the
+        // already-added x-token/x-nonce/x-timestamp/x-app-version. No bearer and no
+        // x-platform/x-arch/x-source on GETs. None of these are signed.
+        headers.insert(
+            HeaderName::from_static("x-os-type"),
+            HeaderValue::from_static("Windows"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-runtime-env"),
+            HeaderValue::from_static(""),
+        );
+        if !credential.user_id.trim().is_empty() {
+            if let Ok(value) = HeaderValue::from_str(credential.user_id.trim()) {
+                headers.insert(HeaderName::from_static("x-user-id"), value);
+            }
+        }
         headers
     }
 
@@ -131,6 +157,31 @@ impl TeleagentHttp {
             ("x-superagent-device-id", credential.device_id.as_str()),
         ];
         for (name, value) in fields {
+            if let Ok(value) = HeaderValue::from_str(value) {
+                headers.insert(HeaderName::from_static(name), value);
+            }
+        }
+        // Request/session/trace headers the real client sends (Charles trace,
+        // 3.2.0-rc.3). None of these are inside the HMAC signature; they are
+        // per-request correlation ids, safe to synthesize.
+        let session = Uuid::new_v4().to_string();
+        let request_id = Uuid::new_v4().to_string();
+        let message_id = format!("msg_{request_id}");
+        let query_id = format!("q_{request_id}");
+        let upstream_id = Uuid::new_v4().to_string();
+        let extra = [
+            ("x-device-os", "Windows"),
+            ("x-device-os-version", OS_VERSION),
+            ("x-session-id", session.as_str()),
+            ("x-request-id", request_id.as_str()),
+            ("x-message-id", message_id.as_str()),
+            ("x-teleai-root-session-id", session.as_str()),
+            ("x-teleai-query-id", query_id.as_str()),
+            ("x-teleai-upstream-request-id", upstream_id.as_str()),
+            ("x-teleai-client-type", "desktop"),
+            ("x-teleai-run-unit-type", RUN_UNIT_TYPE),
+        ];
+        for (name, value) in extra {
             if let Ok(value) = HeaderValue::from_str(value) {
                 headers.insert(HeaderName::from_static(name), value);
             }

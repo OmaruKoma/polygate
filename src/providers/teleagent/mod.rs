@@ -1,7 +1,7 @@
 //! TeleAgent (China Telecom 星辰超级智能体) provider.
 //!
 //! Evidence: `docs/TELEAGENT_MIGRATION.md`, reverse engineered from the
-//! desktop client 3.1.0 on 2026-11-18 (Go engine `super-agent-code`, signed
+//! desktop client 3.1.0 on 2026-11-18 (re-probed on 3.1.1, 2026-12-06) (Go engine `super-agent-code`, signed
 //! `X-SA-*` request set) and exercised against the live upstream.
 //!
 //! What this adapter deliberately does **not** do:

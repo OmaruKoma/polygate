@@ -19,8 +19,17 @@
 pub const GATEWAY_BASE: &str = "https://gateway.qwenwork.cn";
 /// OAuth token endpoint lives on the web origin.
 pub const OAUTH_BASE: &str = "https://qwenwork.cn";
+/// Refresh grant endpoint (measured).
 pub const OAUTH_TOKEN_PATH: &str = "/oauth2/token";
-/// Desktop client id, required by the refresh grant.
+/// Authorization-code grant endpoint (published by discovery, 2026-12-09).
+pub const TOKEN_PATH: &str = "/auth/oauth/token";
+/// Authorization endpoint for the browser PKCE flow.
+pub const AUTHORIZE_PATH: &str = "/oauth2/auth";
+/// The upstream pins the callback to this literal host + path (any port).
+pub const CALLBACK_PATH: &str = "/oauth/callback";
+/// Public-client scope the desktop client requests.
+pub const SCOPE: &str = "openid offline_access qwen_work";
+/// Desktop client id; a public OAuth client (no secret).
 pub const OAUTH_CLIENT_ID: &str = "qwenwork-desktop-app";
 
 pub const USERINFO_PATH: &str = "/api/v1/userinfo";

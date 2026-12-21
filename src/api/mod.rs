@@ -186,6 +186,10 @@ pub struct ApiState {
     /// Request body ceiling. Screenshot-heavy agent conversations exceed
     /// Axum's 2 MB default, so the server setting is applied explicitly.
     max_body_bytes: usize,
+    /// What `GET /v1/models` advertises (`server.model_list`). Resolution is
+    /// never affected: a native id is callable bare or as `provider::model`
+    /// even when the list only reports aliases.
+    model_list: crate::config::ModelListScope,
 }
 
 impl ApiState {
@@ -199,7 +203,14 @@ impl ApiState {
             storage: None,
             cors_origins: Vec::new(),
             max_body_bytes: 16 * 1024 * 1024,
+            model_list: crate::config::ModelListScope::All,
         }
+    }
+
+    /// Choose what `GET /v1/models` advertises (`server.model_list`).
+    pub fn with_model_list(mut self, scope: crate::config::ModelListScope) -> Self {
+        self.model_list = scope;
+        self
     }
 
     /// Answer CORS preflight for the given origins instead of relying on a
@@ -338,18 +349,29 @@ async fn health() -> Json<Value> {
 
 async fn list_models(State(state): State<ApiState>) -> Response {
     let mut data = Vec::new();
+    let catalog = state.catalog.current().await;
     if let Some(routes) = &state.routes {
         if let Ok(views) =
             crate::model_service::list_aliases(routes.storage(), &state.registry).await
         {
             for view in views {
-                if let Some(item) = crate::model_service::alias_model_json(&view, &state.registry) {
+                if let Some(item) =
+                    crate::model_service::alias_model_json(&view, &state.registry, &catalog)
+                {
                     data.push(item);
                 }
             }
         }
     }
-    let catalog = state.catalog.current().await;
+    // `server.model_list = "aliases"` keeps the picker to the multi-target
+    // aliases. Native ids stay resolvable (bare or `provider::model`); they are
+    // simply not advertised, because the same upstream id appears once per
+    // provider and most of those duplicates only resolve after disambiguation.
+    // An alias-less deployment falls back to the native list: an empty
+    // `/v1/models` would leave a fresh client with nothing to pick.
+    if matches!(state.model_list, crate::config::ModelListScope::Aliases) && !data.is_empty() {
+        return Json(json!({ "object": "list", "data": data })).into_response();
+    }
     for entry in catalog.enabled(&state.registry) {
         let Some(provider) = state.registry.get(&entry.provider) else {
             continue;
@@ -362,6 +384,7 @@ async fn list_models(State(state): State<ApiState>) -> Response {
             "owned_by": entry.provider.to_string(),
             "display_name": entry.display_name.clone().unwrap_or_else(|| entry.id.clone()),
             "context_window": entry.context_window,
+            "max_output": entry.max_output,
             "polygate": {
                 "provider": entry.provider.to_string(),
                 "kind": entry.provider.kind.as_str(),
@@ -461,6 +484,12 @@ fn anthropic_error_response(err: &GatewayError) -> Response {
 /// global cap: an alias may list ten targets, and three failures on the first
 /// few must not stop the healthy ones from being tried.
 const MAX_TARGET_ATTEMPTS: usize = 3;
+/// How much upstream input a single client request may spend on failover,
+/// relative to one attempt's estimated input. `2` lets one full replay happen
+/// (auth/429 on the first target, one healthy retry) but stops a 400k-token
+/// conversation from being replayed into five full upstream calls — the cadence
+/// upstream risk engines flag as machine traffic.
+const RETRY_INPUT_BUDGET_MULTIPLIER: u64 = 2;
 /// A rate-limited pool (every account answered 429) is frequently just full,
 /// not broken: CodeArts closes a session slightly after the 60 s start window
 /// frees the slot, so an immediate retry hits the same wall. Rather than
@@ -501,6 +530,7 @@ async fn handle_wire<W: WireRequest>(
                     upstream_model: String::new(),
                     api: request.api_name(),
                     stream: streaming,
+                    real_model: None,
                     started: std::time::Instant::now(),
                 }
                 .write(error.kind.http_status().as_u16(), Some(error.kind), 0, 0)
@@ -627,9 +657,69 @@ async fn dispatch<W: WireRequest>(
     let mut excluded: Vec<String> = Vec::new();
     let mut last_error: Option<GatewayError> = None;
     let mut final_log: Option<LogContext> = None;
+    // Failover is only worth it while the *conversation* stays cheap. A retry
+    // resends the whole history, so a 400k-token context retried five times is
+    // five full upstream calls — the cadence an upstream risk engine reads as
+    // machine traffic (Raccoon 200109). Estimate the request's input once, allow
+    // only a small multiple of it across all attempts, and stop switching when
+    // that is spent; the client gets the real error instead of a replay storm.
+    let estimated_input = request
+        .to_chat_request(
+            resolved
+                .targets
+                .first()
+                .map(|target| target.upstream_id.as_str())
+                .unwrap_or(resolved.exposed_id.as_str()),
+            String::new(),
+        )
+        .map(|internal| crate::providers::estimated_input_tokens(&internal))
+        .unwrap_or(0);
+    let input_budget = estimated_input.saturating_mul(RETRY_INPUT_BUDGET_MULTIPLIER);
+    let mut retried_input: u64 = 0;
+    // Context-window guard: an alias may fan out to upstreams whose declared
+    // input windows differ by an order of magnitude (a 180k Qoder model beside
+    // a 1M one). Sending an 800k prompt to the 180k target is what makes the
+    // upstream cut the stream halfway and the client show "output stopped".
+    // Prefer the targets that declare room for the estimated prompt; when none
+    // does, keep the full list so the upstream still gets a chance to answer
+    // (a declared window can be conservative) and the client sees a real error
+    // instead of a silent truncation.
+    let fitting: Vec<RouteTarget> = if resolved.is_alias && estimated_input > 0 {
+        let catalog = state.catalog.current().await;
+        let mut fits = Vec::new();
+        let mut skipped = Vec::new();
+        for target in &resolved.targets {
+            let (window, _) = catalog.model_limits(&target.provider, &target.upstream_id);
+            match window {
+                Some(window) if estimated_input > window => {
+                    skipped.push(format!(
+                        "{}::{} ({window})",
+                        target.provider_id, target.upstream_id
+                    ));
+                }
+                _ => fits.push(target.clone()),
+            }
+        }
+        if !skipped.is_empty() {
+            tracing::warn!(
+                alias = %resolved.exposed_id,
+                estimated_input,
+                skipped = %skipped.join(", "),
+                "skipping alias targets whose declared context window is too small"
+            );
+        }
+        fits
+    } else {
+        Vec::new()
+    };
+    let candidates: &[RouteTarget] = if fitting.is_empty() {
+        &resolved.targets
+    } else {
+        &fitting
+    };
 
     loop {
-        for target in order_targets(&resolved.targets, &session_id) {
+        for target in order_targets(candidates, &session_id) {
             let provider = match state
                 .registry
                 .require_capability(&target.provider, capability)
@@ -654,9 +744,13 @@ async fn dispatch<W: WireRequest>(
                         // different account per request throws away the upstream
                         // prompt cache and changes quality mid-task.
                         let opened = if resolved.is_alias {
-                            router.open_affine(key, &excluded).await
+                            router
+                                .open_affine(key, &excluded, Some(&target.upstream_id))
+                                .await
                         } else {
-                            router.open_excluding(key, &excluded).await
+                            router
+                                .open_excluding(key, &excluded, Some(&target.upstream_id))
+                                .await
                         };
                         match opened {
                             Ok(route) => Some(route),
@@ -674,8 +768,20 @@ async fn dispatch<W: WireRequest>(
                     }
                     _ => None,
                 };
+                // Park a rate-limit cooldown at model granularity only where the
+                // upstream limit really is model-scoped: DuMate's
+                // `Guard-Retry-After-Ms` throttles one model (observed: a 429 on
+                // deepseek leaves glm answerable), so a 429 there must not take
+                // the whole account out of rotation. Other providers publish a
+                // generic `Retry-After` whose scope is unknown; they keep the
+                // account-wide park.
                 let (credential, context) = match &route {
-                    Some(route) => (route.credential().clone(), route.provider_context()),
+                    Some(route) => {
+                        if target.provider.kind == ProviderKind::Dumate {
+                            route.set_model(target.upstream_id.clone());
+                        }
+                        (route.credential().clone(), route.provider_context())
+                    }
                     None => (
                         Credential::from_value(json!({})),
                         ProviderContext::default(),
@@ -693,16 +799,22 @@ async fn dispatch<W: WireRequest>(
                     upstream_model: target.upstream_id.clone(),
                     api: request.api_name(),
                     stream: streaming,
+                    real_model: None,
                     started,
                 });
                 final_log = log.clone();
+                // Every attempt resends the full history. Once the accumulated
+                // estimate passes the budget, stop switching: another replay is
+                // a full upstream call, which is exactly the cadence a risk
+                // engine flags. The client gets the real error instead.
+                retried_input = retried_input.saturating_add(estimated_input);
                 let internal = match request
                     .to_chat_request(&target.upstream_id, Uuid::new_v4().to_string())
                 {
                     Ok(internal) => internal,
                     Err(error) => {
                         if let Some(route) = route {
-                            fail_route(state, Some(route), &error).await;
+                            fail_route(state, Some(route), Some(&target.upstream_id), &error).await;
                         }
                         return Err(error);
                     }
@@ -728,8 +840,10 @@ async fn dispatch<W: WireRequest>(
                                 Err(error) => {
                                     let account =
                                         route.as_ref().map(|route| route.account_id().to_string());
-                                    let again = retry_same_target(&error);
-                                    fail_route(state, route, &error).await;
+                                    let again =
+                                        retry_same_target(&error) && retried_input < input_budget;
+                                    fail_route(state, route, Some(&target.upstream_id), &error)
+                                        .await;
                                     exclude_account(&mut excluded, account);
                                     last_error = Some(error);
                                     if again {
@@ -757,8 +871,8 @@ async fn dispatch<W: WireRequest>(
                         Err(error) => {
                             let account =
                                 route.as_ref().map(|route| route.account_id().to_string());
-                            let again = retry_same_target(&error);
-                            fail_route(state, route, &error).await;
+                            let again = retry_same_target(&error) && retried_input < input_budget;
+                            fail_route(state, route, Some(&target.upstream_id), &error).await;
                             exclude_account(&mut excluded, account);
                             last_error = Some(error);
                             if again {
@@ -780,8 +894,9 @@ async fn dispatch<W: WireRequest>(
                                 );
                                 let account =
                                     route.as_ref().map(|route| route.account_id().to_string());
-                                let again = retry_same_target(&error);
-                                fail_route(state, route, &error).await;
+                                let again =
+                                    retry_same_target(&error) && retried_input < input_budget;
+                                fail_route(state, route, Some(&target.upstream_id), &error).await;
                                 exclude_account(&mut excluded, account);
                                 last_error = Some(error);
                                 if again {
@@ -814,7 +929,9 @@ async fn dispatch<W: WireRequest>(
                                 }
                             };
                             if let Some(log) = log {
-                                log.write(200, None, input, output).await;
+                                log.with_real_model(response.real_model.clone())
+                                    .write(200, None, input, output)
+                                    .await;
                             }
                             record_usage(state, target, &resolved.exposed_id, &response, "ok")
                                 .await;
@@ -823,8 +940,8 @@ async fn dispatch<W: WireRequest>(
                         Err(error) => {
                             let account =
                                 route.as_ref().map(|route| route.account_id().to_string());
-                            let again = retry_same_target(&error);
-                            fail_route(state, route, &error).await;
+                            let again = retry_same_target(&error) && retried_input < input_budget;
+                            fail_route(state, route, Some(&target.upstream_id), &error).await;
                             exclude_account(&mut excluded, account);
                             last_error = Some(error);
                             if again {
@@ -837,14 +954,26 @@ async fn dispatch<W: WireRequest>(
             }
         }
 
-        // Every account answered with a rate limit. Wait out the remaining
-        // upstream slot lifetime instead of handing the client a 429.
+        // Every account answered with a rate limit. Two very different cases
+        // land here:
+        //
+        // * a pool briefly full of upstream slots (CodeArts frees a session a
+        //   moment after its start window closes). No account was individually
+        //   told to wait, so a short delay is worth it.
+        // * an *account-level* limit the upstream parked with an explicit
+        //   duration (`DuMate` `Guard-Retry-After-Ms`, `Retry-After`). The
+        //   scheduler has already parked those accounts for that long; sleeping
+        //   3 s and retrying the same excluded set spins for the whole budget
+        //   and still answers 429. Return at once instead, with `Retry-After`.
         let rate_limited = state.router.is_some()
             && matches!(
                 last_error.as_ref(),
                 Some(error) if error.kind == ErrorKind::RateLimited
             );
-        if rate_limited && started.elapsed() < RATE_LIMIT_WAIT_BUDGET {
+        let parked_by_upstream = last_error
+            .as_ref()
+            .is_some_and(|error| error.retry_after.is_some());
+        if rate_limited && !parked_by_upstream && started.elapsed() < RATE_LIMIT_WAIT_BUDGET {
             excluded.clear();
             tokio::time::sleep(RATE_LIMIT_RETRY_DELAY).await;
             continue;
@@ -974,8 +1103,20 @@ async fn record_usage(
     }
 }
 
-async fn fail_route(state: &ApiState, route: Option<RouteLease>, error: &GatewayError) {
+async fn fail_route(
+    state: &ApiState,
+    route: Option<RouteLease>,
+    model: Option<&str>,
+    error: &GatewayError,
+) {
     if let (Some(router), Some(route)) = (&state.router, route) {
+        // A model-scoped rejection (the account is not entitled to this exact
+        // model) parks the pair so the next session skips it instead of
+        // burning one upstream call per conversation. Account health is left
+        // untouched: the credential is fine, only this model is unusable.
+        if matches!(error.kind, ErrorKind::ModelUnavailable) {
+            router.quarantine_model(route.account_id(), model);
+        }
         router.report_failure(&route, error).await;
         router.finish(route).await;
     }

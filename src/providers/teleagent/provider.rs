@@ -201,6 +201,7 @@ impl Provider for TeleagentProvider {
         credential: &Credential,
         request: ChatRequest,
     ) -> Result<ChatResponse, GatewayError> {
+        ensure_exposed(&request.model)?;
         let credential = self.credential(credential)?;
         let body = serde_json::to_vec(&convert::build_body(&request, false)?)
             .map_err(|_| GatewayError::internal("TeleAgent body serialization failed"))?;
@@ -218,8 +219,25 @@ impl Provider for TeleagentProvider {
         credential: &Credential,
         request: ChatRequest,
     ) -> Result<ChatStream, GatewayError> {
+        ensure_exposed(&request.model)?;
         let credential = self.credential(credential)?;
         self.open_stream_with(credential, request).await
+    }
+}
+
+/// Refuse a model that is not one of the six visible ones. `chat-lite` /
+/// `chat-nano` are internal aliases with unclear billing; the operator chose to
+/// keep the gateway to the official picker set, so a direct hit is a 400.
+fn ensure_exposed(model: &str) -> Result<(), GatewayError> {
+    if super::models::EXPOSED_MODELS
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(model))
+    {
+        Ok(())
+    } else {
+        Err(GatewayError::model_unavailable(format!(
+            "TeleAgent model `{model}` is not in the exposed catalogue (only the six official models are served)"
+        )))
     }
 }
 

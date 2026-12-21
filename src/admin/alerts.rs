@@ -96,17 +96,30 @@ pub struct ExpiringCredential {
     pub renewable: bool,
 }
 
-/// Non-empty `refresh_token` / `refreshToken` marks a credential that the
-/// provider renews on its own.
+/// Non-empty renewal material marks a credential whose short-lived half the
+/// provider re-mints on its own.
+///
+/// Two shapes exist:
+/// * an OAuth-style `refresh_token` (CodeArts, Lingxi);
+/// * a long-lived **console cookie** that mints a new bearer on demand
+///   (DuMate `console_cookie`, and the same account-level session the desktop
+///   client keeps). Its bearer only lasts ~18 h, so without counting the cookie
+///   the alert would fire every day for an account that is actually healthy.
 pub fn has_refresh_material(credential: &Value) -> bool {
-    ["refresh_token", "refreshToken", "RefreshToken"]
-        .iter()
-        .any(|key| {
-            credential
-                .get(*key)
-                .and_then(Value::as_str)
-                .is_some_and(|value| !value.trim().is_empty())
-        })
+    const REFRESH_KEYS: &[&str] = &[
+        "refresh_token",
+        "refreshToken",
+        "RefreshToken",
+        "console_cookie",
+        "dumate_cookie",
+        "dumateCookie",
+    ];
+    REFRESH_KEYS.iter().any(|key| {
+        credential
+            .get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    })
 }
 
 /// Extract `(label, remaining, end)` packages from a stored quota `raw`.
@@ -739,6 +752,31 @@ mod tests {
         assert!(!has_refresh_material(&json!({"session": "s"})));
     }
 
+    #[test]
+    fn a_console_cookie_counts_as_renewal_material() {
+        // DuMate's bearer lives ~18 h but the console cookie re-mints it, so an
+        // expiry inside the window is not a "needs re-import" warning.
+        assert!(has_refresh_material(&json!({"console_cookie": "BDUSS=x"})));
+        assert!(has_refresh_material(&json!(
+            {"access_token": "t", "dumate_cookie": "BDUSS=x"}
+        )));
+        assert!(!has_refresh_material(&json!({"console_cookie": "   "})));
+    }
+
+    #[test]
+    fn a_renewable_dumate_expiry_is_not_reported_when_healthy() {
+        let now = Utc::now();
+        let credential = json!({
+            "access_token": "t",
+            "console_cookie": "BDUSS=x",
+            "expires_at": (now + Duration::hours(5)).timestamp(),
+        });
+        // Health gate lives in `expiring_credentials`; this asserts the two
+        // inputs it consults, so a regression in either key shows up here.
+        assert!(credential_expiry(&credential).is_some());
+        assert!(has_refresh_material(&credential));
+    }
+
     #[tokio::test]
     async fn unknown_router_rows_are_not_an_upstream() {
         let storage = Storage::open_memory().await.expect("storage");
@@ -765,6 +803,7 @@ mod tests {
                     input_tokens: 1,
                     output_tokens: 1,
                     latency_ms: 10,
+                    real_model: None,
                 })
                 .await
                 .expect("record");
@@ -842,6 +881,7 @@ mod tests {
                     input_tokens: 1,
                     output_tokens: 1,
                     latency_ms: 100,
+                    real_model: None,
                 })
                 .await
                 .expect("record");

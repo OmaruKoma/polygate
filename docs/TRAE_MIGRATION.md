@@ -384,7 +384,7 @@ cancellation        false
 | 不估算积分 | 只上报上游真实 usage |
 | `401 → AuthExpired`（参考为 DEAD） | 401 后强制刷新一次再重试；AuthExpired 区分于 AuthInvalid |
 | 不做 pacer / 提示词改写 / 渠道规避 | 属于风险控制绕过或内容改写，明确不迁移 |
-| 不生成 machine/device id | 设备指纹伪造红线；改为运维显式提供并随凭据持久化 |
+| 留空则随机生成 machine/device id（对齐参考 `new_machine_identity`） | 单用户网关免手填；TRAE 授权/换票不校验这对值，只作推理请求头；见 `AGENTS.md` §2「设备标识例外（仅 TRAE）」 |
 | `userJwt` 回退优先 `RefreshToken` 再 `Token` | 与参考 `callback.py:117-122` 一致；`Token` 不能当刷新令牌优先使用 |
 | 额度只用 `ide_user_ent_usage`（CN） | Coding2API 主路径；dsh 的 `usage_summary` 仅在响应自带时采用 |
 | Intl 额度只报订阅计划 | 只有 `ide_user_pay_status` 证据；数字一律 `null`，不按 CN 猜测 |
@@ -433,9 +433,11 @@ Finished `dev` profile ...
 - 登录 URL：`https://www.trae.cn/authorization`，携带
   `client_id=en1oxy7wnw8j9n`、`auth_callback_url`、`login_trace_id`
   （`machine_id + device_id` 的后 16 位）与运维提供的 `machine_id` / `device_id`。
-- **设备身份策略**：PolyGate **不生成** machine/device id。`start` 要求两者均为
-  32 位十六进制，否则 `BadRequest`；Intl 登录返回 `Unsupported`（没有可信 OAuth 主机）。
-  设备值随授权流加密（AAD 绑定 flow id）保存，授权成功后写入凭据。
+- **设备身份策略**：`machine_id` / `device_id` **可不填**。留空时 `start` 为本次登录
+  随机生成一对 hex32（`new_machine_identity`，对齐 `Coding2API callback.py:31`），
+  填了则校验为 32 位十六进制并使用所给值；两种情况都随授权流加密（AAD 绑定 flow id）
+  保存，授权成功后写入凭据。Intl 登录返回 `Unsupported`（没有可信 OAuth 主机）。
+  `login_trace_id` = `(machine_id + device_id)[-16:]`，与参考一致，用于把回调钉到本次登录。
 - 回调：`/oauth/callback` 收到 `refreshToken` 时**不**完成授权、不回显 token，
   只渲染“请把地址栏链接粘贴回面板”的页面；面板用已认证的
   `POST /admin/api/auth/trae/{flow_id}/complete` 提交完整 URL。

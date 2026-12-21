@@ -25,6 +25,7 @@ mod model;
 mod officeace;
 mod qoder;
 mod quota;
+mod raccoon;
 mod scheduler;
 mod service;
 mod teleagent;
@@ -52,6 +53,7 @@ pub use model::{
 pub use officeace::OfficeAceCheckinExecutor;
 pub use qoder::QoderCheckinExecutor;
 pub use quota::{MockQuotaRefreshHook, QuotaRefreshHook, QuotaRefreshRequest};
+pub use raccoon::RaccoonCheckinExecutor;
 pub use scheduler::{CheckinScheduler, Sleeper, TokioSleeper};
 pub use service::CheckinService;
 pub use teleagent::TeleagentCheckinExecutor;

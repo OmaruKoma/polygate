@@ -14,24 +14,28 @@
 //! bearer; without that cookie quota stays `unknown`, never 0.
 //!
 //! Credential lifecycle: the bearer is minted from the console cookie session
-//! and lasts ~18 h; this adapter does **not** re-mint it (that needs the
-//! console cookie flow). It reports `AuthExpired` once `expires_at` passes so
-//! the operator re-seeds through the admin panel / `import-dumate`.
+//! (`GET /api/dumate/app/token/get`) and lasts ~24 h (measured 2026-12-17). When the operator stored
+//! the console cookie, the bearer is **re-minted automatically** shortly before
+//! expiry (the cookie itself lives far longer — seen valid to 2028) and persisted
+//! with CAS, so the account keeps working without a daily re-seed. Without the
+//! cookie it reports `AuthExpired` at expiry for a manual re-import.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use futures_util::stream;
+use parking_lot::Mutex;
 
 use crate::accounts::{AuthStatus, Credential};
 use crate::config::{ProviderKind, Region, Verification};
 use crate::error::{ErrorKind, GatewayError};
 use crate::protocol::{ChatRequest, ChatResponse};
 use crate::providers::{
-    Capabilities, ChatStream, Provider, ProviderContext, ProviderInfo, StreamItem, UpstreamModel,
+    Capabilities, ChatStream, CredentialStore, Provider, ProviderContext, ProviderInfo, StreamItem,
+    UpstreamModel,
 };
 use crate::quota::QuotaSnapshot;
 
@@ -50,6 +54,11 @@ pub struct DumateProvider {
     info: ProviderInfo,
     http: Arc<DumateHttp>,
     stream_idle: Duration,
+    /// Persists a refreshed bearer. Present once wired at registry build.
+    store: Option<Arc<dyn CredentialStore>>,
+    /// One in-process refresh lock per account, so concurrent requests do not
+    /// each mint a token.
+    refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl std::fmt::Debug for DumateProvider {
@@ -85,6 +94,8 @@ impl DumateProvider {
             info,
             http: Arc::new(DumateHttp::new(client)),
             stream_idle: STREAM_IDLE_TIMEOUT,
+            store: None,
+            refresh_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -99,6 +110,107 @@ impl DumateProvider {
         let mut provider = Self::new(id, region, verification, client.clone());
         provider.http = Arc::new(DumateHttp::with_base(client, base));
         provider
+    }
+
+    /// Tests only: point the gateway AND the console (mint/points) at the same
+    /// mock server so a refresh can be exercised end to end without a network.
+    #[cfg(test)]
+    pub fn with_mock(mut self, base: impl Into<String>) -> Self {
+        let base = base.into();
+        self.http = Arc::new(
+            DumateHttp::with_base(reqwest::Client::new(), base.clone()).with_console_base(base),
+        );
+        self
+    }
+
+    pub fn with_credentials_store(mut self, store: Arc<dyn CredentialStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    fn refresh_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.refresh_locks.lock();
+        Arc::clone(
+            locks
+                .entry(account_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// Resolve a usable credential, re-minting the bearer from the stored
+    /// console cookie when it is close to (or past) expiry. Persisted with CAS
+    /// so a concurrent refresh does not clobber a newer revision. Without a
+    /// store or a console cookie this is a plain pass-through (an expired bearer
+    /// then fails later with an honest `AuthExpired`).
+    async fn credential_for(
+        &self,
+        context: &ProviderContext,
+        credential: &Credential,
+    ) -> Result<DumateCredential, GatewayError> {
+        let parsed = self.credential(credential)?;
+        let now = self.now();
+        if !parsed.needs_refresh(now, region::REFRESH_SKEW_SECONDS) {
+            return Ok(parsed);
+        }
+        let (Some(store), Some(account_id)) = (self.store.as_ref(), context.account_id.as_ref())
+        else {
+            return Ok(parsed);
+        };
+        if parsed.console_cookie.is_empty() {
+            return Ok(parsed);
+        }
+
+        let lock = self.refresh_lock(account_id);
+        let _guard = lock.lock_owned().await;
+
+        // Another request may have refreshed while this one waited.
+        let (latest, revision) = match store.load_credential(account_id).await? {
+            Some(value) => value,
+            None => (credential.clone(), context.credential_revision.unwrap_or(0)),
+        };
+        let latest = self.credential(&latest)?;
+        if !latest.needs_refresh(self.now(), region::REFRESH_SKEW_SECONDS) {
+            return Ok(latest);
+        }
+        if latest.console_cookie.is_empty() {
+            return Ok(latest);
+        }
+
+        let (token, expires_at) = self.http.mint_token(&latest.console_cookie).await?;
+        // The console returns the SAME bearer until it actually expires. If the
+        // mint did not change the token or extend the expiry, there is nothing
+        // new to persist (avoids re-writing the credential every request during
+        // the pre-expiry skew window).
+        if token == latest.access_token && expires_at == latest.expires_at {
+            return Ok(latest);
+        }
+        let refreshed = DumateCredential {
+            access_token: token,
+            account_id: latest.account_id.clone(),
+            device_id: latest.device_id.clone(),
+            console_cookie: latest.console_cookie.clone(),
+            expires_at,
+            region: latest.region,
+        };
+        let secret = Credential::from_value(refreshed.to_json());
+        match store.update_credential(account_id, revision, &secret).await {
+            Ok(_) => Ok(refreshed),
+            Err(update_error) => {
+                // A concurrent writer won; use the stored value if it is fresh.
+                if let Some((stored, _)) = store.load_credential(account_id).await? {
+                    let stored = self.credential(&stored)?;
+                    if !stored.needs_refresh(self.now(), region::REFRESH_SKEW_SECONDS) {
+                        return Ok(stored);
+                    }
+                }
+                if update_error.kind == ErrorKind::Storage {
+                    return Err(update_error);
+                }
+                // Keep the freshly minted bearer for this request even if the
+                // write lost the race; it is valid right now.
+                Ok(refreshed)
+            }
+        }
     }
 
     /// Whether the given region has a DuMate deployment (only CN).
@@ -133,13 +245,20 @@ impl DumateProvider {
         let body = convert::build_body(&request, false)?;
         let body = serde_json::to_vec(&body)
             .map_err(|_| GatewayError::internal("DuMate body serialization failed"))?;
-        let value = self.http.chat_json(&credential, &body).await?;
+        let (value, real_model) = self
+            .http
+            .chat_json_with_real_model(&credential, &body)
+            .await?;
         let id = value
             .get("id")
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        convert::parse_response(id, &request.model, &value)
+        let mut response = convert::parse_response(id, &request.model, &value)?;
+        // Keep the routed model observable: an alias like `glm-5` may resolve to
+        // a concrete upstream model, and only the header says which.
+        response.real_model = real_model;
+        Ok(response)
     }
 
     async fn open_stream_with(
@@ -310,6 +429,27 @@ impl Provider for DumateProvider {
         parse_catalog(&value)
     }
 
+    /// Context-aware probe: refresh an expiring bearer from the stored cookie
+    /// first so the admin "valid" state reflects a token that will actually work.
+    async fn auth_status_with_context(
+        &self,
+        context: &ProviderContext,
+        credential: &Credential,
+    ) -> Result<AuthStatus, GatewayError> {
+        let credential = match self.credential_for(context, credential).await {
+            Ok(credential) => credential,
+            Err(error) if error.kind == ErrorKind::AuthExpired => return Ok(AuthStatus::Expired),
+            Err(error) => return Err(error),
+        };
+        if credential.is_expired(self.now()) {
+            return Ok(AuthStatus::Expired);
+        }
+        match self.http.models(&credential).await {
+            Ok(_) => Ok(AuthStatus::Valid),
+            Err(error) => Self::error_from_probe(error),
+        }
+    }
+
     /// The inference gateway has no balance endpoint, but DuMate shares one
     /// Baidu points ledger with Comate, read from the console with the console
     /// cookie. Without a cookie quota stays `Unknown`, never 0.
@@ -367,19 +507,23 @@ impl Provider for DumateProvider {
 
     async fn chat_with_context(
         &self,
-        _context: &ProviderContext,
+        context: &ProviderContext,
         credential: &Credential,
         request: ChatRequest,
     ) -> Result<ChatResponse, GatewayError> {
-        self.chat(credential, request).await
+        let credential = self.credential_for(context, credential).await?;
+        self.ensure_usable(&credential)?;
+        self.chat_with(credential, request).await
     }
 
     async fn chat_stream_with_context(
         &self,
-        _context: &ProviderContext,
+        context: &ProviderContext,
         credential: &Credential,
         request: ChatRequest,
     ) -> Result<ChatStream, GatewayError> {
-        self.chat_stream(credential, request).await
+        let credential = self.credential_for(context, credential).await?;
+        self.ensure_usable(&credential)?;
+        self.open_stream_with(credential, request).await
     }
 }

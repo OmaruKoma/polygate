@@ -66,11 +66,13 @@
       label: "Loomy",
       authPath: "loomy",
       siteNote:
-        "Loomy 没有浏览器授权入口：登录会话只能从官方桌面客户端的 auth-session.json 里取出（14 天有效、无刷新令牌）。PolyGate 只保存这个会话，不保存手机号或密码，也不生成设备身份。",
-      startLabel: "导入会话",
+        "Loomy 支持浏览器授权：点「打开授权页面」用讯飞账号登录，完成后浏览器停在 loomy-desktop:// 深链页，把地址栏链接粘贴回本窗口即可。PolyGate 会用登录得到的网站会话换出模型 session（约 14 天、无刷新令牌），只保存该 session，不保存手机号或密码。也可以直接粘贴 desktop 端的 auth-session.json 里的 session。",
+      startLabel: "打开授权页面",
       successToast: "Loomy 账号已导入",
       supportsCheckin: true,
       sessionImport: true,
+      browserAuth: true,
+      pasteCallback: true,
       sessionPath: "loomy",
       sessionPattern: "^[0-9a-zA-Z._-]{16,512}$",
       sessionLabel: "登录会话",
@@ -79,6 +81,7 @@
       sessionUserId: true,
       cnLoginOnly: true,
       regionHint: "Loomy 只有中国站一个部署，站点固定为 CN。",
+      autoCheckNote: "等待在 Loomy 页面完成登录；完成后把地址栏链接粘贴到下方。",
     },
     teleagent: {
       label: "TeleAgent",
@@ -97,36 +100,43 @@
       label: "QwenWork",
       authPath: "qwenwork",
       siteNote:
-        "QwenWork（千问办公）没有浏览器授权入口：登录态是桌面客户端 auth-v2.dat 里的 OAuth access/refresh 令牌对（access 约 7 天、refresh 约 25 天）。PolyGate 只保存这对令牌，过期续期在网关内存中完成，不接触账号密码，也不生成设备身份。",
-      startLabel: "导入 OAuth 令牌",
+        "QwenWork（千问办公）支持浏览器授权：点「打开授权页面」后用千问账号登录，完成后浏览器停在 127.0.0.1 回调页，把地址栏链接粘贴回本窗口即可。PolyGate 只保存授权返回的 OAuth access/refresh 令牌（access 约 7 天、refresh 约 25 天），过期在网关内存中自动续期，不接触密码、不生成设备身份。也可以直接导入 auth-v2.dat 里的令牌对。",
+      startLabel: "打开授权页面",
       successToast: "QwenWork 账号已导入",
       supportsCheckin: false,
       oauthPairImport: true,
+      browserAuth: true,
+      pasteCallback: true,
       sessionPath: "qwenwork",
       cnLoginOnly: true,
       regionHint: "QwenWork 只有 qwenwork.cn 一个部署，站点固定为 CN。",
+      autoCheckNote: "等待在千问办公页面完成登录；完成后把浏览器地址栏链接粘贴到下方。",
     },
     joycode: {
       label: "JoyCode",
       authPath: "joycode",
       siteNote:
-        "JoyCode（京东科技）没有浏览器授权入口：登录态是 ~/.joycode/auth.json 里的 pt_key（JD SSO）。PolyGate 只保存这个令牌和租户标识，不接触账号密码，也不生成设备身份。",
-      startLabel: "导入 pt_key",
+        "JoyCode（京东科技）支持浏览器授权：点「打开授权页面」用京东账号登录，完成后浏览器停在 127.0.0.1 回调页，把地址栏链接粘贴回本窗口即可。PolyGate 只保存 JD SSO 的 pt_key，不接触密码。也可以直接粘贴 pt_key（取自 ~/.joycode/auth.json）。",
+      startLabel: "打开授权页面",
       successToast: "JoyCode 账号已导入",
       supportsCheckin: false,
       ptKeyImport: true,
+      browserAuth: true,
+      pasteCallback: true,
       sessionPath: "joycode",
       cnLoginOnly: true,
       regionHint: "JoyCode 只有 joycode-cn 一个部署，站点固定为 CN。",
+      autoCheckNote: "等待在京东登录页完成授权；完成后把浏览器地址栏链接粘贴到下方。",
     },
     lingxi: {
       label: "Lingxi",
       authPath: "lingxi",
       siteNote:
-        "灵犀AI助手（中国移动）没有浏览器授权入口：登录态是桌面客户端 SSO 登录产出的 access/refresh 单链（v2_agent_ 令牌对）。PolyGate 只保存这对令牌并自动轮换，不接触账号密码，也不生成设备身份。注意：桌面端与网关只能一方持有这条链，桌面重新登录会顶掉网关的对，需要重新导入。短信登录产出的令牌没有模型通道，不能用于导入。",
-      startLabel: "导入种子",
+        "灵犀AI助手（中国移动）支持网页授权：可扫码（推荐，手机灵犀/微信扫，有模型通道）或手机验证码登录。PolyGate 只保存登录产出的 access/refresh 令牌对并自动轮换，不接触密码、不生成设备身份。注意：桌面端与网关只能一方持有这条链，桌面重新登录会顶掉网关的对。也可直接粘贴种子（短信产出的链可能无模型通道，会被探活挡下）。",
+      startLabel: "开始登录",
       successToast: "Lingxi 账号已导入",
       supportsCheckin: true,
+      lingxiAuth: true,
       seedImport: true,
       sessionPath: "lingxi",
       cnLoginOnly: true,
@@ -136,7 +146,7 @@
       label: "DuMate",
       authPath: "dumate",
       siteNote:
-        "DuMate（百度）走云端 OpenAI 兼容网关，工具调用是真的。没有浏览器授权入口：凭据是桌面客户端从控制台会话换来的 personal gateway bearer（Authorization: Bearer，约 18 小时有效）。PolyGate 只保存这个 bearer、账号/设备标识和可选的控制台 Cookie，不接触账号密码。带上 Cookie 会显示积分并启用每日签到（+500 分）；bearer 过期后需在客户端重新登录再抓一次重新导入（约一天一换）。",
+        "DuMate（百度）走云端 OpenAI 兼容网关，工具调用是真的。没有浏览器授权入口：凭据是桌面客户端从控制台会话换来的 personal gateway bearer（Authorization: Bearer，约 18 小时有效）。PolyGate 只保存这个 bearer、账号/设备标识和可选的控制台 Cookie，不接触账号密码。带上 Cookie 会显示积分、启用每日签到（+500 分），并让网关在 bearer 临近过期时自动重换（Cookie 有效期很长，不用每天重导）；没有 Cookie 时 bearer 过期需重新导入。",
       startLabel: "导入 bearer",
       successToast: "DuMate 账号已导入",
       supportsCheckin: true,
@@ -144,6 +154,27 @@
       sessionPath: "dumate",
       cnLoginOnly: true,
       regionHint: "DuMate 只有 dumate-svc.baidu.com 一个部署，站点固定为 CN。",
+    },
+    raccoon: {
+      label: "Raccoon",
+      authPath: "raccoon",
+      siteNote:
+        "商汤小浣熊走网页同源的 OpenAI 兼容接口。支持浏览器授权：点「打开授权页面」用小浣熊账号登录，完成后浏览器停在 office-raccoon:// 深链页，把地址栏链接粘贴回本窗口即可。授权换回的是 access/refresh 配对，网关会在临期前自动续期（IAM 会话约 30 天上限，到顶后需重新登录）；只粘贴 xhx_token 则视为浏览器令牌，不续期、到期重导。设备 id 用该账号上游真实绑定的那台（导入时从 user_info 读出），不伪造。不保存手机号或密码。",
+      startLabel: "打开授权页面",
+      successToast: "Raccoon 账号已导入",
+      supportsCheckin: true,
+      sessionImport: true,
+      browserAuth: true,
+      pasteCallback: true,
+      sessionPath: "raccoon",
+      sessionPattern: "^[A-Za-z0-9._~+/=%:;\\- ]{16,4096}$",
+      sessionLabel: "会话令牌 / Cookie",
+      sessionPlaceholder: "xhx_token 的值（eyJ...）或整段 Cookie",
+      sessionHint: "在网页开发者工具里取 Cookie 的 xhx_token（或整段 Cookie 直接粘贴）。uid 可选，填了能把新令牌绑到同一账号。若粘贴的是桌面端 auth.json，请改用 CLI 的 import-raccoon 以便同时保存 refresh_token。",
+      sessionUserId: true,
+      cnLoginOnly: true,
+      regionHint: "小浣熊只有 xiaohuanxiong.com 一个部署，站点固定为 CN。",
+      autoCheckNote: "等待在小浣熊页面完成授权；完成后把浏览器地址栏链接粘贴到下方。",
     },
     officeace: {
       label: "OfficeAce",
@@ -163,11 +194,12 @@
       label: "TRAE",
       authPath: "trae",
       siteNote:
-        "将打开 TRAE 官方授权页面。需要填入与本机 Trae 一致的 machineId / deviceId（telemetry.machineId 与 deviceId）；PolyGate 不会生成或伪造设备身份。授权完成后浏览器会停在一个提示页，把地址栏链接粘贴回本窗口即可完成绑定。",
+        "将打开 TRAE 官方授权页面（3.4.x 登录流程），用 TRAE 账号登录即可。machineId / deviceId 可不填：留空时网关为本次登录随机生成一对（仅作推理请求头，不影响登录），填了则用你提供的值并随该账号保存。网关还会为本次登录生成 PKCE 校验与设备签名密钥并随凭据保存（用于后续刷新）。授权完成后浏览器会停在一个提示页，把地址栏链接粘贴回本窗口即可完成绑定。",
       startLabel: "打开授权页面",
       successToast: "TRAE 账号授权成功",
       supportsCheckin: true,
       needsDeviceIds: true,
+      deviceIdsOptional: true,
       pasteCallback: true,
       cnLoginOnly: true,
       autoCheckNote: "等待在官方页面完成授权；完成后把地址栏链接粘贴到下方。",
@@ -689,11 +721,15 @@
           ? `<p class="hint">${esc(provider.regionHint || "该 Provider 仅 CN 站点提供已验证的授权入口。")}</p>`
           : ""}
         ${provider.sessionImport
-          ? `<label>${esc(provider.sessionLabel)}<input id="flow-session" spellcheck="false" autocomplete="off" placeholder="${esc(provider.sessionPlaceholder)}"></label>
-             ${provider.sessionUserId
-               ? `<label>用户 ID（可选）<input id="flow-userid" spellcheck="false" autocomplete="off" placeholder="填了就能把新会话绑到同一账号"></label>`
-               : ""}
-             <p class="hint">${esc(provider.sessionHint)}</p>`
+          ? `<details class="token-fallback"${provider.browserAuth ? "" : " open"}>
+               <summary>${provider.browserAuth ? `或手动粘贴${esc(provider.sessionLabel)}` : esc(provider.sessionLabel)}</summary>
+               <label>${esc(provider.sessionLabel)}<input id="flow-session" spellcheck="false" autocomplete="off" placeholder="${esc(provider.sessionPlaceholder)}"></label>
+               ${provider.sessionUserId
+                 ? `<label>用户 ID（可选）<input id="flow-userid" spellcheck="false" autocomplete="off" placeholder="填了就能把新会话绑到同一账号"></label>`
+                 : ""}
+               <p class="hint">${esc(provider.sessionHint)}</p>
+               <button class="btn" type="button" id="flow-import-session">导入${esc(provider.sessionLabel)}</button>
+             </details>`
           : ""}
         ${provider.cookieImport
           ? `<label>Cookie 串<textarea id="flow-cookies" rows="3" spellcheck="false" placeholder="sessionid=...; ttwid=...; passport_csrf_token=..."></textarea></label>
@@ -709,28 +745,64 @@
              <p class="hint">令牌在 <code>~/.local/share/TeleAgent/users/v1_public_*/app-auth/token.json</code>（v10 加密），可用 tools/teleagent-extract.cmd 一键导出。上游实测不校验设备标识，但客户端会携带，建议一并导入。</p>`
           : ""}
         ${provider.oauthPairImport
-          ? `<label>access token<textarea id="flow-access-token" rows="2" spellcheck="false" placeholder="eyJhbGciOi..."></textarea></label>
-             <label>refresh token<input id="flow-refresh-token" spellcheck="false" autocomplete="off" placeholder="ory_rt_..."></label>
-             <label>到期时间（可选）<input id="flow-expires-at" spellcheck="false" placeholder="2026-12-06T07:14:47.365Z 或 Unix 秒"></label>
-             <p class="hint">令牌在 <code>%APPDATA%/QwenWorkCN/auth-v2.dat</code>（v10 加密），可用 tools/qwenwork-extract.cmd 一键导出。refresh token 过期后需在客户端重新登录再导入。</p>`
+          ? `<details class="token-fallback"${provider.browserAuth ? "" : " open"}>
+               <summary>${provider.browserAuth ? "或手动粘贴 OAuth 令牌" : "OAuth 令牌"}</summary>
+               <label>access token<textarea id="flow-access-token" rows="2" spellcheck="false" placeholder="eyJhbGciOi..."></textarea></label>
+               <label>refresh token<input id="flow-refresh-token" spellcheck="false" autocomplete="off" placeholder="ory_rt_..."></label>
+               <label>到期时间（可选）<input id="flow-expires-at" spellcheck="false" placeholder="2026-12-06T07:14:47.365Z 或 Unix 秒"></label>
+               <p class="hint">令牌在 <code>%APPDATA%/QwenWorkCN/auth-v2.dat</code>（v10 加密），可用 tools/qwenwork-extract.cmd 一键导出。</p>
+               <button class="btn" type="button" id="flow-import-pair">导入这对令牌</button>
+             </details>`
           : ""}
         ${provider.ptKeyImport
-          ? `<label>pt_key（auth.json 的 tokens.access_token）<textarea id="flow-pt-key" rows="3" spellcheck="false" placeholder="MTc5NjI2...cmJR"></textarea></label>
-             <label>tenant（可选）<input id="flow-tenant" spellcheck="false" autocomplete="off" placeholder="tenant_jd_..."></label>
-             <label>login_type（可选）<input id="flow-login-type" spellcheck="false" autocomplete="off" placeholder="PIN_JD_CLOUD"></label>
-             <p class="hint">在 <code>~/.joycode/auth.json</code> 取 <code>tokens.access_token</code>（与 refresh_token 相同）、<code>tenant</code>、<code>login_type</code>。不填可默认 JD / PIN_JD_CLOUD。</p>`
+          ? `<details class="token-fallback"${provider.browserAuth ? "" : " open"}>
+               <summary>${provider.browserAuth ? "或手动粘贴 pt_key" : "pt_key"}</summary>
+               <label>pt_key（auth.json 的 tokens.access_token）<textarea id="flow-pt-key" rows="3" spellcheck="false" placeholder="MTc5NjI2...cmJR"></textarea></label>
+               <label>tenant（可选）<input id="flow-tenant" spellcheck="false" autocomplete="off" placeholder="tenant_jd_..."></label>
+               <label>login_type（可选）<input id="flow-login-type" spellcheck="false" autocomplete="off" placeholder="PIN_JD_CLOUD"></label>
+               <p class="hint">在 <code>~/.joycode/auth.json</code> 取 <code>tokens.access_token</code>（与 refresh_token 相同）、<code>tenant</code>、<code>login_type</code>。不填可默认 JD / PIN_JD_CLOUD。</p>
+               <button class="btn" type="button" id="flow-import-ptkey">导入 pt_key</button>
+             </details>`
+          : ""}
+        ${provider.lingxiAuth
+          ? `<div id="lingxi-auth">
+               <div class="segmented" id="lingxi-mode">
+                 <button data-mode="qr" class="active">扫码登录</button>
+                 <button data-mode="sms">手机验证码</button>
+               </div>
+               <div id="lingxi-qr" class="lingxi-pane">
+                 <button class="btn" type="button" id="lingxi-qr-start">生成二维码</button>
+                 <div id="lingxi-qr-box" class="muted"></div>
+               </div>
+               <div id="lingxi-sms" class="lingxi-pane" style="display:none">
+                 <label>手机号<input id="lingxi-phone" spellcheck="false" autocomplete="off" placeholder="11 位手机号"></label>
+                 <button class="btn" type="button" id="lingxi-sms-send">发送验证码</button>
+                 <label>验证码<input id="lingxi-sms-code" spellcheck="false" autocomplete="off" placeholder="6 位短信验证码"></label>
+                 <button class="btn primary" type="button" id="lingxi-sms-login">登录</button>
+               </div>
+               <div id="lingxi-status" class="muted"></div>
+             </div>`
           : ""}
         ${provider.seedImport
           ? (provider.authPath === "dumate"
               ? `<label>种子（key=value 行）<textarea id="flow-seed" rows="6" spellcheck="false" autocomplete="off" placeholder="access_token=99a56bbf-...&#10;account_id=94e28884...&#10;device_id=1|windows....&#10;console_cookie=BDUSS=...; bce-user-info=...&#10;expires_at=1796..."></textarea></label>
-                 <p class="hint">DuMate 的 bearer 从桌面客户端进程内存取（约 18 小时有效）。access_token 必填；account_id / device_id 建议带上（对应 X-Dumate-Account-Id / X-Dumate-Device-Id）；console_cookie（完整 Cookie 头，含 bce-user-info）可选，填了才显示积分并启用每日签到（+500 分，Baidu points 账）；expires_at 是 epoch 秒，可省。过期后重抓再导入。</p>`
-              : `<label>种子（key=value 行）<textarea id="flow-seed" rows="7" spellcheck="false" autocomplete="off" placeholder="account=13616509143&#10;access_token=v2_agent_...&#10;access_expires_at=...&#10;refresh_token=v2_agent_...&#10;refresh_expires_at=..."></textarea></label>
-                 <p class="hint">从桌面客户端 SSO 登录环境导出：account/access_token/access_expires_at/refresh_token/refresh_expires_at 五行（gw_base 可带可不带）。access 约 2 小时、refresh 约 48 小时；每次刷新轮换两枚令牌。短信登录产出的令牌没有模型通道，不能导入。</p>`)
+                 <p class="hint">DuMate 的 bearer 从桌面客户端进程内存取（约 18 小时有效）。access_token 必填；account_id / device_id 建议带上（对应 X-Dumate-Account-Id / X-Dumate-Device-Id）；console_cookie（完整 Cookie 头，含 bce-user-info）建议必填：显示积分、启用签到（+500 分，Baidu points 账），并让网关自动续 bearer（临近过期重换，不必每天重导）；expires_at 是 epoch 秒，可省。</p>`
+              : `<details class="token-fallback">
+                 <summary>或手动粘贴种子（桌面端 auth-session）</summary>
+                 <label>种子（key=value 行）<textarea id="flow-seed" rows="7" spellcheck="false" autocomplete="off" placeholder="account=13616509143&#10;access_token=v2_agent_...&#10;access_expires_at=...&#10;refresh_token=v2_agent_...&#10;refresh_expires_at=..."></textarea></label>
+                 <p class="hint">从桌面客户端 SSO 登录环境导出：account/access_token/access_expires_at/refresh_token/refresh_expires_at 五行。access 约 2 小时、refresh 约 48 小时；每次刷新轮换两枚令牌。短信登录产出的令牌可能没有模型通道，会被探活挡下。</p>
+                 <button class="btn" type="button" id="lingxi-import-seed">导入种子</button>
+               </details>`)
           : ""}
         ${provider.needsDeviceIds
-          ? `<label>machineId（客户端 machine id）<input id="flow-machine" maxlength="128" spellcheck="false" placeholder="Trae 的 telemetry.machineId，通常 64 位十六进制"></label>
-             <label>deviceId（客户端 device id）<input id="flow-device" maxlength="128" spellcheck="false" placeholder="Trae 的 deviceId，通常是纯数字"></label>
-             <p class="hint">PolyGate 不会生成设备标识，也不会修改浏览器指纹；这两个值只随该账号凭据保存。</p>`
+          ? `<details${provider.deviceIdsOptional ? "" : " open"}>
+               <summary>设备标识 machineId / deviceId（${provider.deviceIdsOptional ? "可选，留空自动生成" : "必填"}）</summary>
+               <label>machineId（客户端 machine id）<input id="flow-machine" maxlength="128" spellcheck="false" placeholder="留空则自动生成；或填本机 Trae 的 telemetry.machineId（64 位十六进制）"></label>
+               <label>deviceId（客户端 device id）<input id="flow-device" maxlength="128" spellcheck="false" placeholder="留空则自动生成；或填本机 Trae 的 deviceId（通常纯数字）"></label>
+               <p class="hint">${provider.deviceIdsOptional
+                 ? "留空时网关为本次登录随机生成一对 hex32（仅作推理请求头，登录不校验），随该账号凭据保存；填写时须为字母/数字/-/_。"
+                 : "PolyGate 不会生成设备标识，也不会修改浏览器指纹；这两个值只随该账号凭据保存。"}</p>
+             </details>`
           : ""}
         ${provider.switchAccount
           ? `<label class="check"><input type="checkbox" id="flow-switch"> 先退出当前华为云会话（添加另一个账号时勾选，否则会直接复用浏览器里的账号）</label>`
@@ -743,6 +815,19 @@
       ],
     });
     let selected = region;
+    const pairButton = $("#flow-import-pair", modal);
+    if (pairButton) {
+      pairButton.addEventListener("click", () => importOAuthPair(modal, provider));
+    }
+    const ptKeyButton = $("#flow-import-ptkey", modal);
+    if (ptKeyButton) {
+      ptKeyButton.addEventListener("click", () => importPtKey(modal, provider));
+    }
+    const sessionButton = $("#flow-import-session", modal);
+    if (sessionButton) {
+      sessionButton.addEventListener("click", () => importSession(modal, provider));
+    }
+    bindLingxiControls(modal, provider);
     $$("#flow-region button", modal).forEach((button) =>
       button.addEventListener("click", () => {
         selected = button.dataset.region;
@@ -961,16 +1046,129 @@
     }
   }
 
+  // ---- Lingxi: QR scan / SMS (two sub-flows) ----
+  function bindLingxiControls(modal, provider) {
+    if (!provider.lingxiAuth) return;
+    const status = $("#lingxi-status", modal);
+    const qrPane = $("#lingxi-qr", modal);
+    const smsPane = $("#lingxi-sms", modal);
+    let qrTimer = null;
+    let smsFlowId = null;
+
+    $$("#lingxi-mode button", modal).forEach((button) =>
+      button.addEventListener("click", () => {
+        $$("#lingxi-mode button", modal).forEach((b) => b.classList.toggle("active", b === button));
+        const qr = button.dataset.mode === "qr";
+        qrPane.style.display = qr ? "" : "none";
+        smsPane.style.display = qr ? "none" : "";
+      }),
+    );
+    const seedBtn = $("#lingxi-import-seed", modal);
+    if (seedBtn) seedBtn.addEventListener("click", () => importLingxiSeed(modal, provider));
+
+    const finish = () => {
+      clearInterval(qrTimer);
+      qrTimer = null;
+      toast(provider.successToast, "ok");
+      closeModal();
+      renderRoute();
+    };
+
+    $("#lingxi-qr-start", modal).addEventListener("click", async () => {
+      clearInterval(qrTimer);
+      status.textContent = "正在生成二维码…";
+      try {
+        const result = await api("/admin/api/auth/lingxi/qr/start", {
+          method: "POST",
+          body: JSON.stringify({ name: $("#flow-name", modal).value.trim() || null }),
+        });
+        const flow = result.flow || {};
+        const img = result.qr_code_base64
+          ? `<img alt="二维码" style="width:180px;height:180px" src="${result.qr_code_base64.startsWith("data:") ? "" : "data:image/png;base64,"}${esc(result.qr_code_base64)}">`
+          : `<a href="${esc(result.qr_code_url || "")}" target="_blank" rel="noreferrer">打开二维码链接</a>`;
+        $("#lingxi-qr-box", modal).innerHTML = `${img}<div class="tiny">用灵犀App/微信扫码后在此等待…</div>`;
+        status.textContent = "等待扫码…";
+        const flowId = flow.flow_id;
+        qrTimer = setInterval(async () => {
+          try {
+            const view = await api(`/admin/api/auth/lingxi/${encodeURIComponent(flowId)}`);
+            if (view.status === "succeeded") return finish();
+            if (["failed", "cancelled", "expired"].includes(view.status)) {
+              clearInterval(qrTimer);
+              qrTimer = null;
+              status.textContent = view.error || "扫码登录未完成，请重试。";
+            } else {
+              status.textContent = "已扫码，等待确认…";
+            }
+          } catch (error) {
+            if (error.status === 401) {
+              clearInterval(qrTimer);
+              qrTimer = null;
+            }
+          }
+        }, 1600);
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+
+    $("#lingxi-sms-send", modal).addEventListener("click", async () => {
+      const phone = $("#lingxi-phone", modal).value.trim();
+      status.textContent = "正在发送验证码…";
+      try {
+        const view = await api("/admin/api/auth/lingxi/sms/start", {
+          method: "POST",
+          body: JSON.stringify({ phone, name: $("#flow-name", modal).value.trim() || null }),
+        });
+        smsFlowId = view.flow_id;
+        status.textContent = "验证码已发送，请查收短信。";
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+
+    $("#lingxi-sms-login", modal).addEventListener("click", async () => {
+      if (!smsFlowId) {
+        status.textContent = "请先发送验证码。";
+        return;
+      }
+      const code = $("#lingxi-sms-code", modal).value.trim();
+      status.textContent = "正在登录…";
+      try {
+        const view = await api(
+          `/admin/api/auth/lingxi/${encodeURIComponent(smsFlowId)}/complete`,
+          { method: "POST", body: JSON.stringify({ code }) },
+        );
+        if (view.status === "succeeded") return finish();
+        status.textContent = view.error || "登录未完成。";
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+  }
+
+  function startLingxiAuth(modal) {
+    // The dedicated control panel (QR / SMS) drives the actual login; clicking
+    // the primary button just nudges the operator to pick a mode.
+    const status = $("#lingxi-status", modal) || $("#flow-status", modal);
+    status.textContent = "选择「扫码登录」或「手机验证码」开始。";
+  }
+
   async function startAuthFlow(modal) {
     const provider = modal.provider || PROVIDERS[state.provider] || PROVIDERS.codearts;
     const status = $("#flow-status", modal);
-    if (provider.ptKeyImport) {
+    if (provider.ptKeyImport && !provider.browserAuth) {
       return importPtKey(modal, provider);
+    }
+    if (provider.lingxiAuth) {
+      return startLingxiAuth(modal, provider);
     }
     if (provider.seedImport) {
       return importLingxiSeed(modal, provider);
     }
-    if (provider.oauthPairImport) {
+    // A provider that supports the browser flow uses it as the primary action;
+    // the manual token fields (if any) are a fallback wired to their own button.
+    if (provider.oauthPairImport && !provider.browserAuth) {
       return importOAuthPair(modal, provider);
     }
     if (provider.cookieImport) {
@@ -979,7 +1177,7 @@
     if (provider.tokenImport) {
       return importTokenLogin(modal, provider);
     }
-    if (provider.sessionImport) {
+    if (provider.sessionImport && !provider.browserAuth) {
       return importSession(modal, provider);
     }
     const region = provider.cnLoginOnly ? "cn" : modal.flowRegion();
@@ -988,15 +1186,19 @@
     if (provider.needsDeviceIds) {
       const machine = $("#flow-machine", modal).value.trim();
       const device = $("#flow-device", modal).value.trim();
-      // The desktop client sends the 64-hex telemetry machine id and a numeric
-      // device id; only require opaque-token shape, matching the gateway.
+      // Both ids are optional. When provided they must be opaque tokens, the
+      // same shape the gateway accepts; a blank field is simply omitted.
       const safeId = /^[A-Za-z0-9_-]{1,128}$/;
-      if (!safeId.test(machine) || !safeId.test(device)) {
-        status.textContent = "machineId 与 deviceId 只能包含字母、数字、- 和 _。";
+      if (machine && !safeId.test(machine)) {
+        status.textContent = "machineId 只能包含字母、数字、- 和 _。";
         return;
       }
-      body.machine_id = machine;
-      body.device_id = device;
+      if (device && !safeId.test(device)) {
+        status.textContent = "deviceId 只能包含字母、数字、- 和 _。";
+        return;
+      }
+      if (machine) body.machine_id = machine;
+      if (device) body.device_id = device;
     }
     if (provider.switchAccount) {
       const toggle = $("#flow-switch", modal);

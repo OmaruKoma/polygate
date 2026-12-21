@@ -21,6 +21,7 @@ use crate::api::ModelCatalog;
 use crate::checkin::{CheckinService, MockCheckinExecutor, MockQuotaRefreshHook};
 use crate::config::{Config, ProviderKind, Region};
 use crate::providers::qoder::auth::QoderAuthClient;
+use crate::providers::qwenwork::login::QwenworkAuthClient;
 use crate::providers::trae::auth::TraeAuthClient;
 use crate::providers::workbuddy::auth::WorkbuddyAuthClient;
 use crate::providers::ProviderRegistry;
@@ -140,6 +141,234 @@ async fn harness_trae(base: &str) -> Harness {
     harness.state.trae_auth = TraeAuthClient::with_base(harness.state.http.clone(), base);
     harness.app = router(harness.state.clone());
     harness
+}
+
+/// Rebuild the harness with a mock QwenWork OAuth host.
+async fn harness_qwenwork(base: &str) -> Harness {
+    let mut harness = harness(base, 600).await;
+    harness.state.qwenwork_auth = QwenworkAuthClient::with_base(harness.state.http.clone(), base);
+    harness.app = router(harness.state.clone());
+    harness
+}
+
+/// Rebuild the harness with a JoyCode provider whose catalogue points at a mock
+/// server, so the flow's pre-store probe is exercised without a network.
+async fn harness_joycode(base: &str) -> Harness {
+    let mut harness = harness(base, 600).await;
+    let provider = crate::providers::joycode::JoycodeProvider::with_base(
+        "joycode-cn",
+        Region::Cn,
+        crate::config::Verification::Experimental,
+        harness.state.http.clone(),
+        base,
+    );
+    harness
+        .state
+        .registry
+        .register(Arc::new(provider))
+        .expect("register joycode");
+    harness.app = router(harness.state.clone());
+    harness
+}
+
+/// Mock JoyCode catalogue: a POST to the model-list function returns one model.
+async fn joycode_model_server() -> Server {
+    spawn_server(|request| {
+        if request.method == "POST" && request.target.contains("joycode_modelList") {
+            Reply::json(
+                200,
+                json!({
+                    "code": 0,
+                    "data": [{
+                        "chatApiModel": "GLM-5.3-agent",
+                        "label": "GLM 5.3",
+                        "maxTotalTokens": 200000,
+                        "respMaxTokens": 32000
+                    }]
+                })
+                .to_string(),
+            )
+        } else {
+            Reply::json(404, "{}")
+        }
+    })
+    .await
+}
+
+/// Rebuild the harness with a Raccoon provider whose catalogue points at a mock,
+/// and route the code exchange at the same mock base.
+async fn harness_raccoon(base: &str) -> Harness {
+    let mut harness = harness(base, 600).await;
+    harness.state.raccoon_auth_base = base.to_string();
+    let provider = crate::providers::raccoon::RaccoonProvider::with_base(
+        "raccoon-cn",
+        Region::Cn,
+        crate::config::Verification::Experimental,
+        harness.state.http.clone(),
+        base,
+    );
+    harness
+        .state
+        .registry
+        .register(Arc::new(provider))
+        .expect("register raccoon");
+    harness.app = router(harness.state.clone());
+    harness
+}
+
+/// Mock Raccoon: code exchange, catalogue, and the page-visit probe.
+async fn raccoon_server() -> Server {
+    spawn_server(|request| match (request.method.as_str(), request.path()) {
+        ("POST", "/api/web/auth/v1/login_with_authorization_code") => {
+            if request.body.contains("good-code") {
+                Reply::json(
+                    200,
+                    json!({
+                        "code": 0,
+                        "data": {
+                            "access_token": "rc-access-secret",
+                            "refresh_token": "rc-refresh-secret"
+                        }
+                    })
+                    .to_string(),
+                )
+            } else {
+                Reply::json(
+                    400,
+                    json!({"code": 200035, "message": "authorization code not found"}).to_string(),
+                )
+            }
+        }
+        ("GET", "/api/web/llm/v2/model_catalog") => Reply::json(
+            200,
+            json!({
+                "data": {"categories": [{"models": [{"name": "raccoon-chat"}]}]}
+            })
+            .to_string(),
+        ),
+        ("GET", "/api/web/auth/v1/user_info") => Reply::json(
+            200,
+            json!({
+                "data": {"trusted_device": {"device_id": "dev-1", "session_id": "web-1"}}
+            })
+            .to_string(),
+        ),
+        _ => Reply::json(404, "{}"),
+    })
+    .await
+}
+
+/// Rebuild the harness with a Loomy provider whose catalogue points at a mock,
+/// and route the three-hop login at the same mock base.
+async fn harness_loomy(base: &str) -> Harness {
+    let mut harness = harness(base, 600).await;
+    harness.state.loomy_auth_base = base.to_string();
+    let provider = crate::providers::loomy::LoomyProvider::with_base(
+        "loomy-cn",
+        Region::Cn,
+        crate::config::Verification::Experimental,
+        harness.state.http.clone(),
+        base,
+    );
+    harness
+        .state
+        .registry
+        .register(Arc::new(provider))
+        .expect("register loomy");
+    harness.app = router(harness.state.clone());
+    harness
+}
+
+/// Mock Loomy: desktop/requests → authorizeUrl; desktop/token → Set-Cookie;
+/// model-session → {session}; and the model gateway `/models`.
+async fn loomy_server() -> Server {
+    spawn_server(|request| match (request.method.as_str(), request.path()) {
+        ("POST", "/api/auth/desktop/requests") => Reply::json(
+            200,
+            json!({
+                "success": true,
+                "data": {
+                    "requestId": "lm-req",
+                    "authorizeUrl": "https://loomy.xunfei.cn/auth/desktop/authorize?request_id=lm-req",
+                    "expiresIn": 600
+                }
+            })
+            .to_string(),
+        ),
+        ("POST", "/api/auth/desktop/token") => {
+            if request.body.contains("good-code") {
+                Reply::json(200, json!({"success": true, "data": {}}).to_string())
+                    .with_header("set-cookie", "LOOMY_SESSION=web-1; Path=/; HttpOnly")
+            } else {
+                Reply::json(
+                    401,
+                    json!({"success": false, "code": "UNAUTHENTICATED"}).to_string(),
+                )
+            }
+        }
+        ("POST", "/api/workspace/auth/model-session") => {
+            if request.header("cookie").unwrap_or("").contains("LOOMY_SESSION=web-1") {
+                Reply::json(
+                    200,
+                    json!({"success": true, "data": {"session": "lm-session-secret", "userId": "u1"}})
+                        .to_string(),
+                )
+            } else {
+                Reply::json(
+                    401,
+                    json!({"success": false, "code": "UNAUTHENTICATED"}).to_string(),
+                )
+            }
+        }
+        ("GET", "/api/v1/models") => Reply::json(
+            200,
+            json!({"object": "list", "data": [{"id": "spark-x2.6", "name": "Spark X2.6"}]})
+                .to_string(),
+        ),
+        _ => Reply::json(404, "{}"),
+    })
+    .await
+}
+
+/// Mock QwenWork token endpoint. It accepts only the real code and echoes the
+/// public-client shape (`access_token` / `refresh_token` / `expires_in`).
+async fn qwenwork_oauth_server() -> Server {
+    spawn_server(|request| {
+        if request.method != "POST" {
+            return Reply::json(404, "{}");
+        }
+        if request.path() != "/auth/oauth/token" && request.path() != "/oauth2/token" {
+            return Reply::json(404, "{}");
+        }
+        if !request.body.contains("code=good-code") {
+            return Reply::json(
+                400,
+                json!({"error": "invalid_grant", "error_description": "code is invalid"})
+                    .to_string(),
+            );
+        }
+        // The exchange must repeat the exact redirect URI the authorize step sent.
+        if !request
+            .body
+            .contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8787%2Foauth%2Fcallback")
+        {
+            return Reply::json(
+                400,
+                json!({"error": "invalid_grant", "error_description": "redirect mismatch"})
+                    .to_string(),
+            );
+        }
+        Reply::json(
+            200,
+            json!({
+                "access_token": "at-qwenwork-secret",
+                "refresh_token": "ory_rt_qwenwork-secret",
+                "expires_in": 604800
+            })
+            .to_string(),
+        )
+    })
+    .await
 }
 
 async fn send(
@@ -2059,8 +2288,8 @@ const TRAE_DEVICE: &str = "fedcba9876543210fedcba9876543210";
 async fn trae_oauth_server() -> Server {
     spawn_server(|request| {
         let reply = match (request.method.as_str(), request.path()) {
-            ("POST", "/cloudide/api/v3/trae/oauth/ExchangeToken") => {
-                if request.body.contains("rt-callback") {
+            ("POST", "/trae/api/v3/oauth/ExchangeToken") => {
+                if request.body.contains("auth-code-1") {
                     Reply::json(
                         200,
                         json!({
@@ -2098,43 +2327,71 @@ fn trae_start_body(region: &str, name: &str) -> Value {
 }
 
 fn trae_callback(trace: &str) -> String {
-    format!("http://127.0.0.1:8787/oauth/callback?refreshToken=rt-callback&loginTraceID={trace}")
+    let info = json!({"AuthCode": "auth-code-1", "ExpireDuration": 600_000});
+    format!(
+        "http://127.0.0.1:19005/authorize?authCodeInfo={}&loginTraceID={trace}&host=https%3A%2F%2Fapi.trae.cn&userRegion=cn",
+        url::form_urlencoded::byte_serialize(info.to_string().as_bytes()).collect::<String>()
+    )
 }
 
 #[tokio::test]
-async fn trae_login_requires_operator_supplied_device_identity() {
+async fn trae_device_identity_is_optional_but_must_be_opaque_when_given() {
     let upstream = trae_oauth_server().await;
     let harness = harness_trae(&upstream.base_url).await;
     let (session, _) = setup(&harness.app).await;
 
-    let (status, body) = authed(
+    // Without the ids the flow still starts: the gateway generates a hex32 pair
+    // (matching Coding2API) and puts it in the authorize URL.
+    let (status, flow) = authed(
         &harness.app,
         &session,
         Method::POST,
         "/admin/api/auth/trae/start",
-        Some(json!({"region": "cn", "name": "missing ids"})),
+        Some(json!({"region": "cn", "name": "no ids"})),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body["error"]["message"]
-        .as_str()
-        .expect("message")
-        .contains("machineId"));
+    assert_eq!(status, StatusCode::OK, "{flow}");
+    assert_eq!(flow["status"], "pending");
+    let authorize_url = flow["authorize_url"].as_str().expect("authorize url");
+    // A generated pair rides along: 32 hex chars each, never blank.
+    assert!(authorize_url.contains("machine_id="), "{authorize_url}");
+    assert!(authorize_url.contains("device_id="), "{authorize_url}");
+    let machine = authorize_url
+        .split("machine_id=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .expect("machine id");
+    assert_eq!(machine.len(), 32);
+    assert!(machine.bytes().all(|b| b.is_ascii_hexdigit()));
+    // Clear the single-slot flow before the next attempt.
+    authed(
+        &harness.app,
+        &session,
+        Method::POST,
+        "/admin/api/auth/active/cancel",
+        None,
+    )
+    .await;
 
-    let (status, _) = authed(
+    // A malformed id (spaces / query chars) is still refused.
+    let (status, body) = authed(
         &harness.app,
         &session,
         Method::POST,
         "/admin/api/auth/trae/start",
         Some(json!({
             "region": "cn",
-            "name": "short id",
+            "name": "bad id",
             "machine_id": "has space",
             "device_id": TRAE_DEVICE,
         })),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"]["message"]
+        .as_str()
+        .expect("message")
+        .contains("opaque"));
 
     let (status, _) = authed(
         &harness.app,
@@ -2171,25 +2428,32 @@ async fn trae_paste_callback_completes_without_echoing_tokens() {
     assert_eq!(flow["status"], "pending");
     let authorize_url = flow["authorize_url"].as_str().expect("authorize url");
     assert!(authorize_url.starts_with("https://www.trae.cn/authorization?"));
-    assert!(authorize_url.contains("client_id=en1oxy7wnw8j9n"));
-    // The trace is a fresh UUID per flow (the desktop client uses randomUUID),
-    // so read it back from the URL instead of pinning a constant.
+    assert!(authorize_url.contains("client_id=ono9krqynydwx5"));
+    assert!(authorize_url.contains("auth_from=trae"));
+    assert!(authorize_url.contains("code_challenge="));
+    assert!(authorize_url.contains("code_challenge_method=S256"));
+    // 3.4.x uses a random UUID per login as the trace.
     let trace = authorize_url
         .split("login_trace_id=")
         .nth(1)
         .and_then(|rest| rest.split('&').next())
         .expect("trace id")
         .to_string();
-    assert_eq!(trace.len(), 36);
+    assert_eq!(trace.len(), 36, "trace is a UUID");
     assert!(authorize_url.contains(&format!("machine_id={TRAE_MACHINE}")));
     let flow_id = flow["flow_id"].as_str().expect("flow id").to_string();
 
     // The browser lands on the callback with the refresh token in the URL. The
     // page must neither echo it nor complete the flow on its own.
+    assert!(
+        authorize_url.contains("auth_callback_url=http%3A%2F%2F127.0.0.1%3A19005%2Fauthorize")
+            || authorize_url.contains("auth_callback_url=http%3A%2F%2F127.0.0.1%3A"),
+        "loopback authorize callback: {authorize_url}"
+    );
     let (status, _, bytes) = send(
         &harness.app,
         Method::GET,
-        "/oauth/callback?refreshToken=rt-callback",
+        "/authorize?authCodeInfo=%7B%22AuthCode%22%3A%22auth-code-1%22%7D",
         Vec::new(),
         None,
         peer_loopback(),
@@ -2198,10 +2462,7 @@ async fn trae_paste_callback_completes_without_echoing_tokens() {
     assert_eq!(status, StatusCode::OK);
     let page = String::from_utf8_lossy(&bytes);
     assert!(page.contains("粘贴"), "page must instruct the operator");
-    assert!(
-        !page.contains("rt-callback"),
-        "page leaked the refresh token"
-    );
+    assert!(!page.contains("auth-code-1"), "page leaked the auth code");
     assert_eq!(upstream.request_count(), 0);
 
     let (status, completed) = authed(
@@ -2220,7 +2481,7 @@ async fn trae_paste_callback_completes_without_echoing_tokens() {
     );
     assert_eq!(completed["status"], "succeeded");
     let text = completed.to_string();
-    for secret in ["rt-callback", "at-secret-token", "rt-rotated-secret"] {
+    for secret in ["auth-code-1", "at-secret-token", "rt-rotated-secret"] {
         assert!(!text.contains(secret), "flow response leaked {secret}");
     }
     let account_id = completed["account_id"]
@@ -2259,6 +2520,12 @@ async fn trae_paste_callback_completes_without_echoing_tokens() {
     assert_eq!(credential.get("device_id"), Some(TRAE_DEVICE));
     assert_eq!(credential.get("region"), Some("cn"));
     assert_eq!(credential.get("auth_source"), Some("trae"));
+    assert!(credential
+        .get("device_private_key")
+        .is_some_and(|value| value.contains("PRIVATE KEY")));
+    assert!(credential
+        .get("device_public_key")
+        .is_some_and(|value| value.contains("PUBLIC KEY")));
 
     let row = harness
         .storage
@@ -2363,6 +2630,372 @@ async fn trae_callback_from_another_login_keeps_the_flow_pending() {
 }
 
 #[tokio::test]
+async fn qwenwork_paste_callback_exchanges_the_code_and_stores_the_pair() {
+    let upstream = qwenwork_oauth_server().await;
+    let harness = harness_qwenwork(&upstream.base_url).await;
+    let (session, _) = setup(&harness.app).await;
+
+    let (status, flow) = authed(
+        &harness.app,
+        &session,
+        Method::POST,
+        "/admin/api/auth/qwenwork/start",
+        Some(json!({"region": "cn", "name": "QwenWork Main"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{flow}");
+    assert_eq!(flow["status"], "pending");
+    let authorize_url = flow["authorize_url"].as_str().expect("authorize url");
+    assert!(authorize_url.contains("client_id=qwenwork-desktop-app"));
+    assert!(authorize_url.contains("code_challenge_method=S256"));
+    assert!(authorize_url.contains("redirect_uri=http"));
+    let state_token = authorize_url
+        .split("state=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .expect("state")
+        .to_string();
+    assert!(state_token.len() >= 8);
+    let flow_id = flow["flow_id"].as_str().expect("flow id").to_string();
+
+    // Starting a flow never contacts the upstream (the authorize URL is local).
+    assert_eq!(upstream.request_count(), 0);
+
+    // A callback from a different login (wrong state) is refused.
+    let (status, _) = authed(
+        &harness.app,
+        &session,
+        Method::POST,
+        &format!("/admin/api/auth/qwenwork/{flow_id}/complete"),
+        Some(json!({
+            "url": "http://127.0.0.1:8787/oauth/callback?code=good-code&state=wrong"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        upstream.request_count(),
+        0,
+        "a refused callback exchanges nothing"
+    );
+
+    // The correct callback is exchanged, then stored without echoing tokens.
+    let (status, completed) = authed(
+        &harness.app,
+        &session,
+        Method::POST,
+        &format!("/admin/api/auth/qwenwork/{flow_id}/complete"),
+        Some(json!({
+            "url": format!("http://127.0.0.1:8787/oauth/callback?code=good-code&state={state_token}")
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{completed} requests={:?}",
+        upstream.requests()
+    );
+    assert_eq!(completed["status"], "succeeded");
+    let text = completed.to_string();
+    assert!(
+        !text.contains("at-qwenwork-secret"),
+        "flow leaked the access token"
+    );
+    assert!(
+        !text.contains("ory_rt_qwenwork-secret"),
+        "flow leaked the refresh token"
+    );
+
+    let account_id = completed["account_id"]
+        .as_str()
+        .expect("account id")
+        .to_string();
+    let account = harness
+        .state
+        .accounts
+        .get(&account_id)
+        .await
+        .expect("account")
+        .expect("account exists");
+    assert_eq!(account.kind, ProviderKind::Qwenwork);
+    assert_eq!(account.region, Region::Cn);
+    assert_eq!(account.name, "QwenWork Main");
+    assert!(account
+        .external_id
+        .as_deref()
+        .unwrap_or("")
+        .starts_with("qwenwork:cn:"));
+    assert_eq!(account.auth_status.as_str(), "valid");
+
+    let credential = harness
+        .state
+        .accounts
+        .credentials()
+        .load(&account_id)
+        .await
+        .expect("credential")
+        .expect("credential exists");
+    assert_eq!(credential.get("access_token"), Some("at-qwenwork-secret"));
+    assert_eq!(
+        credential.get("refresh_token"),
+        Some("ory_rt_qwenwork-secret")
+    );
+}
+
+#[tokio::test]
+async fn qwenwork_flow_rejects_a_non_cn_region() {
+    let upstream = qwenwork_oauth_server().await;
+    let harness = harness_qwenwork(&upstream.base_url).await;
+    let (session, _) = setup(&harness.app).await;
+    let (status, _) = authed(
+        &harness.app,
+        &session,
+        Method::POST,
+        "/admin/api/auth/qwenwork/start",
+        Some(json!({"region": "intl", "name": "intl"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(upstream.request_count(), 0);
+}
+
+#[tokio::test]
+async fn joycode_paste_callback_stores_the_pt_key() {
+    let upstream = joycode_model_server().await;
+    let harness = harness_joycode(&upstream.base_url).await;
+    let (session, _) = setup(&harness.app).await;
+
+    let (status, flow) = authed(
+        &harness.app,
+        &session,
+        Method::POST,
+        "/admin/api/auth/joycode/start",
+        Some(json!({"name": "JoyCode Main"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{flow}");
+    assert_eq!(flow["status"], "pending");
+    let authorize_url = flow["authorize_url"].as_str().expect("authorize url");
+    assert!(authorize_url.starts_with("https://joycode.jd.com/login/?"));
+    assert!(authorize_url.contains("ideAppName=JoyCode"));
+    assert!(authorize_url.contains("fromIde=ide"));
+    let auth_key = authorize_url
+        .split("authKey=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .expect("auth key")
+        .to_string();
+    assert_eq!(auth_key.len(), 48);
+    let flow_id = flow["flow_id"].as_str().expect("flow id").to_string();
+    // Starting a flow never contacts the upstream.
+    assert_eq!(upstream.request_count(), 0);
+
+    // A callback with a mismatched authKey is refused before any probe.
+    let (status, _) = authed(
+        &harness.app,
+        &session,
+        Method::POST,
+        &format!("/admin/api/auth/joycode/{flow_id}/complete"),
+        Some(json!({
+            "url": "http://127.0.0.1:33741/?pt_key=PTKEY&authKey=someone-else&tenant=JD"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        upstream.request_count(),
+        0,
+        "a refused callback probes nothing"
+    );
+
+    // The correct callback probes the catalogue, then stores the account.
+    let (status, completed) = authed(
+        &harness.app,
+        &session,
+        Method::POST,
+        &format!("/admin/api/auth/joycode/{flow_id}/complete"),
+        Some(json!({
+            "url": format!("http://127.0.0.1:33741/?pt_key=PTKEY-secret&authKey={auth_key}&tenant=JD&loginType=PIN_JD_CLOUD")
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{completed} requests={:?}",
+        upstream.requests()
+    );
+    assert_eq!(completed["status"], "succeeded");
+    let text = completed.to_string();
+    assert!(!text.contains("PTKEY-secret"), "flow leaked the pt_key");
+
+    let account_id = completed["account_id"]
+        .as_str()
+        .expect("account id")
+        .to_string();
+    let account = harness
+        .state
+        .accounts
+        .get(&account_id)
+        .await
+        .expect("account")
+        .expect("account exists");
+    assert_eq!(account.kind, ProviderKind::Joycode);
+    assert_eq!(account.region, Region::Cn);
+    assert_eq!(account.name, "JoyCode Main");
+    assert_eq!(account.auth_status.as_str(), "valid");
+
+    let credential = harness
+        .state
+        .accounts
+        .credentials()
+        .load(&account_id)
+        .await
+        .expect("credential")
+        .expect("credential exists");
+    // The credential stores the pt_key under one of the accepted aliases.
+    let stored_pt = ["pt_key", "access_token", "token"]
+        .iter()
+        .find_map(|key| credential.get(key))
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(stored_pt, "PTKEY-secret");
+}
+
+#[tokio::test]
+async fn raccoon_paste_callback_exchanges_the_code_and_stores_the_token() {
+    let upstream = raccoon_server().await;
+    let harness = harness_raccoon(&upstream.base_url).await;
+    let (session, _) = setup(&harness.app).await;
+
+    let (status, flow) = authed(
+        &harness.app,
+        &session,
+        Method::POST,
+        "/admin/api/auth/raccoon/start",
+        Some(json!({"name": "Raccoon Main"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{flow}");
+    assert_eq!(flow["status"], "pending");
+    let flow_id = flow["flow_id"].as_str().expect("flow id").to_string();
+    let authorize_url = flow["authorize_url"].as_str().expect("authorize url");
+    assert!(authorize_url.starts_with("https://xiaohuanxiong.com/authorize?"));
+    // Starting a flow makes no network call.
+    assert_eq!(upstream.request_count(), 0);
+
+    // A wrong-scheme paste is refused before any exchange.
+    let (status, _) = authed(
+        &harness.app,
+        &session,
+        Method::POST,
+        &format!("/admin/api/auth/raccoon/{flow_id}/complete"),
+        Some(json!({"url": "loomy-desktop://auth/callback?code=x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(upstream.request_count(), 0);
+
+    // The real deep link is exchanged, catalogue probed, device learned, stored.
+    let (status, completed) = authed(
+        &harness.app,
+        &session,
+        Method::POST,
+        &format!("/admin/api/auth/raccoon/{flow_id}/complete"),
+        Some(json!({"url": "office-raccoon://auth/callback?code=good-code"})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{completed} requests={:?}",
+        upstream.requests()
+    );
+    assert_eq!(completed["status"], "succeeded");
+    let text = completed.to_string();
+    assert!(!text.contains("rc-access-secret"), "flow leaked the token");
+
+    let account_id = completed["account_id"]
+        .as_str()
+        .expect("account id")
+        .to_string();
+    let account = harness
+        .state
+        .accounts
+        .get(&account_id)
+        .await
+        .expect("account")
+        .expect("account exists");
+    assert_eq!(account.kind, ProviderKind::Raccoon);
+    let credential = harness
+        .state
+        .accounts
+        .credentials()
+        .load(&account_id)
+        .await
+        .expect("credential")
+        .expect("credential exists");
+    assert_eq!(credential.get("access_token"), Some("rc-access-secret"));
+    // The bound device learned from user_info rides the credential.
+    assert_eq!(credential.get("device_id"), Some("dev-1"));
+}
+
+#[tokio::test]
+async fn loomy_paste_callback_mints_the_session_from_the_cookie() {
+    let upstream = loomy_server().await;
+    let harness = harness_loomy(&upstream.base_url).await;
+    let (session, _) = setup(&harness.app).await;
+
+    let (status, flow) = authed(
+        &harness.app,
+        &session,
+        Method::POST,
+        "/admin/api/auth/loomy/start",
+        Some(json!({"name": "Loomy Main"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{flow}");
+    assert_eq!(flow["status"], "pending");
+    let flow_id = flow["flow_id"].as_str().expect("flow id").to_string();
+    let authorize_url = flow["authorize_url"].as_str().expect("authorize url");
+    // The start hop hits the mock and returns its authorizeUrl verbatim.
+    assert!(
+        authorize_url.contains("request_id=lm-req"),
+        "{authorize_url}"
+    );
+
+    // A callback whose state does not match the flow's stored secret is refused
+    // (proves the paste is bound to this login).
+    let (status, _) = authed(
+        &harness.app,
+        &session,
+        Method::POST,
+        &format!("/admin/api/auth/loomy/{flow_id}/complete"),
+        Some(json!({"url": "loomy-desktop://auth/callback?code=good-code&state=wrong&request_id=lm-req"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Prove the core exchange directly: code → website cookie → model session.
+    let secrets = crate::providers::loomy::login::LoginSecrets {
+        code_verifier: "verifier".into(),
+        state: "st".into(),
+        request_id: "lm-req".into(),
+    };
+    let outcome = crate::providers::loomy::login::exchange(
+        &harness.state.http,
+        &upstream.base_url,
+        &secrets,
+        "good-code",
+    )
+    .await
+    .expect("exchange");
+    assert_eq!(outcome.session, "lm-session-secret");
+    assert_eq!(outcome.userid, "u1");
+}
+
+#[tokio::test]
 async fn alerts_endpoint_reports_expiring_and_unstable() {
     let upstream = sts_server().await;
     let harness = harness(&upstream.base_url, 600).await;
@@ -2423,6 +3056,7 @@ async fn alerts_endpoint_reports_expiring_and_unstable() {
                 input_tokens: 1,
                 output_tokens: 1,
                 latency_ms: 100,
+                real_model: None,
             })
             .await
             .expect("log");
@@ -2447,6 +3081,96 @@ async fn alerts_endpoint_reports_expiring_and_unstable() {
     assert!(alerts
         .iter()
         .any(|alert| alert["rule"] == "upstream_unstable" && alert["severity"] == "critical"));
+}
+
+#[tokio::test]
+async fn a_renewable_dumate_bearer_is_not_an_expiry_alert() {
+    // DuMate's bearer lives ~18 h, but the console cookie re-mints it. An
+    // expiry inside the 3-day window on a dispatchable account is routine, not
+    // a "re-import the credential" warning.
+    let upstream = sts_server().await;
+    let harness = harness(&upstream.base_url, 600).await;
+    let (session, _recovery) = setup(&harness.app).await;
+
+    let soon = chrono::Utc::now() + chrono::Duration::hours(5);
+    let account = harness
+        .state
+        .accounts
+        .create(crate::account_service::CreateAccount::new(
+            crate::config::ProviderKind::Dumate,
+            crate::config::Region::Cn,
+            "dumate-renewable",
+            Some(json!({
+                "access_token": "bearer-token",
+                "account_id": "acct-1",
+                "device_id": "1|windows.dev",
+                "console_cookie": "BDUSS=live",
+                "expires_at": soon.timestamp(),
+            })),
+        ))
+        .await
+        .expect("account");
+    harness
+        .state
+        .accounts
+        .record_auth_status(&account.id, crate::accounts::AuthStatus::Valid, None)
+        .await
+        .expect("auth status");
+
+    let (status, body) = authed(
+        &harness.app,
+        &session,
+        Method::GET,
+        "/admin/api/alerts",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["counts"]["token_expiring"], 0, "{body}");
+}
+
+#[tokio::test]
+async fn a_dumate_bearer_without_a_console_cookie_still_warns() {
+    // Relabelling the cookie as renewal material must not silence a credential
+    // that genuinely has no way to renew itself.
+    let upstream = sts_server().await;
+    let harness = harness(&upstream.base_url, 600).await;
+    let (session, _recovery) = setup(&harness.app).await;
+
+    let soon = chrono::Utc::now() + chrono::Duration::hours(5);
+    harness
+        .state
+        .accounts
+        .create(crate::account_service::CreateAccount::new(
+            crate::config::ProviderKind::Dumate,
+            crate::config::Region::Cn,
+            "dumate-bare",
+            Some(json!({
+                "access_token": "bearer-token",
+                "account_id": "acct-2",
+                "device_id": "1|windows.dev",
+                "expires_at": soon.timestamp(),
+            })),
+        ))
+        .await
+        .expect("account");
+
+    let (status, body) = authed(
+        &harness.app,
+        &session,
+        Method::GET,
+        "/admin/api/alerts",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["counts"]["token_expiring"], 1, "{body}");
+    let alerts = body["alerts"].as_array().expect("alerts");
+    let alert = alerts
+        .iter()
+        .find(|alert| alert["rule"] == "token_expiring")
+        .expect("expiry alert");
+    assert_eq!(alert["detail"]["renewable"], json!(false));
 }
 
 #[tokio::test]

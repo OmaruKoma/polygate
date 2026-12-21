@@ -235,6 +235,74 @@ async fn responses_accepts_function_call_output_turns() {
 }
 
 #[tokio::test]
+async fn responses_accepts_qoder_agent_sdk_envelope() {
+    // Shape captured from Qoder CN 0.6.9 agent SDK
+    // (`qoder-worker-runtime.obf.mjs`, `UBn`): every turn carries `include`,
+    // `store:false`, `reasoning`, `prompt_cache_key`, `service_tier`,
+    // `text.format` and replayed `reasoning` items. None may 400.
+    let app = echo_app().await;
+    let (status, _, body) = send(
+        &app,
+        post_json(
+            "/v1/responses",
+            &json!({
+                "model": "mock-chat",
+                "instructions": "be brief",
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                    {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "thought"}],
+                     "encrypted_content": "opaque", "status": "completed"},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]},
+                    {"type": "function_call", "call_id": "call-1", "name": "noop", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call-1", "output": "ok"}
+                ],
+                "tools": [{
+                    "type": "function",
+                    "name": "noop",
+                    "parameters": {"type": "object", "properties": {}},
+                    "strict": true
+                }],
+                "stream": true,
+                "store": false,
+                "include": ["reasoning.encrypted_content"],
+                "reasoning": {"effort": "high", "summary": "auto"},
+                "prompt_cache_key": "session-42",
+                "service_tier": "default",
+                "text": {"format": {"type": "text"}}
+            }),
+            Some(KEY),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let events = sse_events(&body);
+    assert_eq!(
+        events.last().map(|(name, _)| name.as_str()),
+        Some("response.completed")
+    );
+}
+
+#[tokio::test]
+async fn responses_rejects_non_text_output_format() {
+    let app = echo_app().await;
+    let (status, _, body) = send(
+        &app,
+        post_json(
+            "/v1/responses",
+            &json!({
+                "model": "mock-chat",
+                "input": "hello",
+                "text": {"format": {"type": "json_schema", "name": "x", "schema": {}}}
+            }),
+            Some(KEY),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&body)["error"]["code"], "invalid_request_error");
+}
+
+#[tokio::test]
 async fn responses_rejects_unsupported_state_and_params() {
     let app = echo_app().await;
     let (status, _, body) = send(

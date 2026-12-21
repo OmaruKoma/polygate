@@ -214,6 +214,17 @@ Anthropic：
 `GET /v1/models` 返回原生模型与可用别名；每项 `polygate` 字段说明来源 Provider、
 Region、是否 Mock、验证状态。别名只要有一个启用的目标就会出现在列表中。
 
+`[server] model_list` 只控制**这个列表广告什么**，不影响名称解析：
+
+| 值 | 列表内容 |
+| --- | --- |
+| `all`（默认） | 别名 + 全部发现的原生 ID |
+| `aliases` | 只列别名；原生 ID 仍可用裸名或 `provider::model` 调用 |
+
+选择 `aliases` 的原因：同一上游 ID 在每个 Provider 各出现一次（实测 `glm-5.3` 7 行、
+`kimi-k3.1-pro` 6 行），而大多数裸名重复 ID 解析会返回 `400` 要求消歧。列表里只剩别名后，
+客户端下拉框不会给出选不中的名字。没有定义任何别名时仍回退到原生列表，避免空列表。
+
 ## 请求日志
 
 每个 `/v1` 请求在 `request_logs` 表记录一条元数据：`request_id`、Provider/账号内部 ID、

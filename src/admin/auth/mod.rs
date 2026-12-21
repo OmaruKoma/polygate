@@ -27,8 +27,13 @@ use crate::error::{ErrorKind, GatewayError};
 use crate::security::{generate_token, hash_token, verify_token};
 
 mod flow;
+mod joycode;
+mod lingxi;
+mod loomy;
 mod officeace;
 mod qoder;
+mod qwenwork;
+mod raccoon;
 mod trae;
 mod workbuddy;
 

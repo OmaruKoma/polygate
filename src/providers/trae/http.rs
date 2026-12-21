@@ -220,9 +220,7 @@ impl TraeHttp {
         } else {
             credential.api_host.clone()
         };
-        let exchanged =
-            super::auth::exchange_refresh_token(&self.client, &base, &credential.refresh_token)
-                .await?;
+        let exchanged = super::auth::refresh_exchange(&self.client, &base, credential).await?;
         credential.merge_refreshed(&exchanged, now)
     }
 

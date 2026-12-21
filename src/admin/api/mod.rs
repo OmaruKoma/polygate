@@ -525,6 +525,9 @@ pub async fn scheduler(State(state): State<AdminState>) -> Response {
                 "inflight": runtime.inflight,
                 "consecutive_failures": runtime.consecutive_failures,
                 "cooling_until": runtime.cooling_until,
+                "model_quarantine": runtime.model_quarantine.iter().map(|(model, until)| {
+                    json!({"model": model, "until": until})
+                }).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -579,6 +582,7 @@ pub async fn request_logs(
                         "input_tokens": log.input_tokens,
                         "output_tokens": log.output_tokens,
                         "latency_ms": log.latency_ms,
+                        "real_model": log.real_model,
                         "created_at": log.created_at,
                     })
                 })
@@ -656,6 +660,7 @@ async fn checkins_body(state: &AdminState) -> Result<Value, GatewayError> {
                     | ProviderKind::Teleagent
                     | ProviderKind::Loomy
                     | ProviderKind::Dumate
+                    | ProviderKind::Raccoon
                     | ProviderKind::Lingxi
                     | ProviderKind::Mock
             ),
@@ -1442,51 +1447,217 @@ pub async fn start_joycode_auth(
     State(state): State<AdminState>,
     Json(request): Json<StartJoycodeAuthRequest>,
 ) -> Response {
-    // Use the provider's built-in login handler
-    match crate::providers::joycode::login::start_login(&state.joycode_login_state, None).await {
-        Ok((login_url, auth_key)) => {
-            let response = json!({
-                "login_url": login_url,
-                "auth_key": auth_key,
-                "redirect_url": request.name.clone().unwrap_or_else(|| "http://127.0.0.1:8787/admin/providers".to_string())
-            });
-            json_ok(response)
-        }
+    match state.start_joycode_flow(request.name).await {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
         Err(error) => json_error(&error),
     }
 }
 
 pub async fn joycode_flow_status(
     State(state): State<AdminState>,
-    Path(auth_key): Path<String>,
+    Path(flow_id): Path<String>,
 ) -> Response {
-    if crate::providers::joycode::login::is_login_valid(&state.joycode_login_state, &auth_key) {
-        let callback_url = crate::providers::joycode::login::get_callback_url(
-            &state.joycode_login_state,
-            &auth_key,
-        );
-        json_ok(json!({
-            "status": "pending",
-            "callback_url": callback_url,
-            "message": "Open the login URL in a browser and complete authentication"
-        }))
-    } else {
-        json_error(&GatewayError::new(
-            ErrorKind::BadRequest,
-            "Login flow not found or expired",
-        ))
+    match state.joycode_flow_status(&flow_id).await {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+pub async fn complete_joycode_auth(
+    State(state): State<AdminState>,
+    Path(flow_id): Path<String>,
+    Json(request): Json<CompleteTraeRequest>,
+) -> Response {
+    match state
+        .complete_joycode_flow(&flow_id, request.url.trim())
+        .await
+    {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
     }
 }
 
 pub async fn cancel_joycode_flow(
-    State(_state): State<AdminState>,
-    Path(_auth_key): Path<String>,
+    State(state): State<AdminState>,
+    Path(flow_id): Path<String>,
 ) -> Response {
-    // Local callback server will be dropped when no longer referenced
-    json_ok(json!({
-        "status": "cancelled",
-        "message": "Login flow cancelled"
-    }))
+    match state.cancel_joycode_flow(&flow_id).await {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raccoon browser authorization
+// ---------------------------------------------------------------------------
+
+pub async fn start_raccoon_auth(
+    State(state): State<AdminState>,
+    Json(request): Json<StartJoycodeAuthRequest>,
+) -> Response {
+    match state.start_raccoon_flow(request.name).await {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+pub async fn raccoon_flow_status(
+    State(state): State<AdminState>,
+    Path(flow_id): Path<String>,
+) -> Response {
+    match state.raccoon_flow_status(&flow_id).await {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+pub async fn complete_raccoon_auth(
+    State(state): State<AdminState>,
+    Path(flow_id): Path<String>,
+    Json(request): Json<CompleteTraeRequest>,
+) -> Response {
+    match state
+        .complete_raccoon_flow(&flow_id, request.url.trim())
+        .await
+    {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+pub async fn cancel_raccoon_flow(
+    State(state): State<AdminState>,
+    Path(flow_id): Path<String>,
+) -> Response {
+    match state.cancel_raccoon_flow(&flow_id).await {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loomy browser authorization
+// ---------------------------------------------------------------------------
+
+pub async fn start_loomy_auth(
+    State(state): State<AdminState>,
+    Json(request): Json<StartJoycodeAuthRequest>,
+) -> Response {
+    match state.start_loomy_flow(request.name).await {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+pub async fn loomy_flow_status(
+    State(state): State<AdminState>,
+    Path(flow_id): Path<String>,
+) -> Response {
+    match state.loomy_flow_status(&flow_id).await {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+pub async fn complete_loomy_auth(
+    State(state): State<AdminState>,
+    Path(flow_id): Path<String>,
+    Json(request): Json<CompleteTraeRequest>,
+) -> Response {
+    match state
+        .complete_loomy_flow(&flow_id, request.url.trim())
+        .await
+    {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+pub async fn cancel_loomy_flow(
+    State(state): State<AdminState>,
+    Path(flow_id): Path<String>,
+) -> Response {
+    match state.cancel_loomy_flow(&flow_id).await {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lingxi web authorization (QR scan / SMS)
+// ---------------------------------------------------------------------------
+
+pub async fn start_lingxi_qr_auth(
+    State(state): State<AdminState>,
+    Json(request): Json<StartJoycodeAuthRequest>,
+) -> Response {
+    match state.start_lingxi_qr_flow(request.name).await {
+        Ok((view, qr_base64, qr_url)) => json_ok(json!({
+            "flow": serde_json::to_value(view).unwrap_or(Value::Null),
+            "qr_code_base64": qr_base64,
+            "qr_code_url": qr_url,
+        })),
+        Err(error) => json_error(&error),
+    }
+}
+
+pub async fn lingxi_qr_flow_status(
+    State(state): State<AdminState>,
+    Path(flow_id): Path<String>,
+) -> Response {
+    match state.lingxi_qr_flow_status(&flow_id).await {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct StartLingxiSmsRequest {
+    pub phone: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+pub async fn start_lingxi_sms_auth(
+    State(state): State<AdminState>,
+    Json(request): Json<StartLingxiSmsRequest>,
+) -> Response {
+    match state
+        .start_lingxi_sms_flow(request.phone, request.name)
+        .await
+    {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CompleteLingxiSmsRequest {
+    pub code: String,
+}
+
+pub async fn complete_lingxi_sms_auth(
+    State(state): State<AdminState>,
+    Path(flow_id): Path<String>,
+    Json(request): Json<CompleteLingxiSmsRequest>,
+) -> Response {
+    match state
+        .complete_lingxi_sms_flow(&flow_id, &request.code)
+        .await
+    {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+pub async fn cancel_lingxi_flow(
+    State(state): State<AdminState>,
+    Path(flow_id): Path<String>,
+) -> Response {
+    match state.cancel_lingxi_flow(&flow_id).await {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1613,6 +1784,59 @@ pub async fn cancel_trae_flow(
     }
 }
 
+// ---------------------------------------------------------------------------
+// QwenWork browser authorization
+// ---------------------------------------------------------------------------
+
+pub async fn start_qwenwork_auth(
+    State(state): State<AdminState>,
+    Json(request): Json<StartAuthRequest>,
+) -> Response {
+    if request.region.trim() != "cn" {
+        return json_error(&GatewayError::bad_request(
+            "QwenWork only has a CN deployment; use region = cn",
+        ));
+    }
+    match state.start_qwenwork_flow(request.name).await {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+pub async fn qwenwork_flow_status(
+    State(state): State<AdminState>,
+    Path(flow_id): Path<String>,
+) -> Response {
+    match state.qwenwork_flow_status(&flow_id).await {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+pub async fn complete_qwenwork_auth(
+    State(state): State<AdminState>,
+    Path(flow_id): Path<String>,
+    Json(request): Json<CompleteTraeRequest>,
+) -> Response {
+    match state
+        .complete_qwenwork_flow(&flow_id, request.url.trim())
+        .await
+    {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
+pub async fn cancel_qwenwork_flow(
+    State(state): State<AdminState>,
+    Path(flow_id): Path<String>,
+) -> Response {
+    match state.cancel_qwenwork_flow(&flow_id).await {
+        Ok(view) => json_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        Err(error) => json_error(&error),
+    }
+}
+
 #[derive(Deserialize, Default)]
 pub struct CallbackQuery {
     #[serde(default)]
@@ -1652,6 +1876,23 @@ pub async fn oauth_callback(
         Ok(flow) => callback_page(true, Some(&flow.flow_id), flow.account_id.as_deref()),
         Err(_) => callback_page(false, None, None),
     }
+}
+
+/// TRAE 3.4.x lands the browser on `http://127.0.0.1:<port>/authorize` with
+/// `authCodeInfo` in the query string. The same rule as `/oauth/callback`
+/// applies: never echo the token, never finalize on an unauthenticated GET.
+pub async fn oauth_authorize_callback(
+    State(_state): State<AdminState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if query
+        .get("authCodeInfo")
+        .or_else(|| query.get("refreshToken"))
+        .is_some_and(|token| !token.trim().is_empty())
+    {
+        return trae_paste_page();
+    }
+    callback_page(false, None, None)
 }
 
 /// TRAE's callback carries token material in the URL. The browser page never
@@ -2310,6 +2551,178 @@ pub async fn import_dumate_session(
         Ok(account) => {
             // Prime the console quota so the account list shows points right
             // away; DuMate has no check-in hook that would refresh it later.
+            let quota = match refresh_quota_for(&state, &account).await {
+                Ok(snapshot) => json!({
+                    "unit": snapshot.unit.as_str(),
+                    "total": snapshot.total,
+                    "remaining": snapshot.remaining,
+                    "unknown": snapshot.remaining.is_none(),
+                }),
+                Err(error) => json!({"unknown": true, "error": error.message}),
+            };
+            json_ok(json!({
+                "account_id": account.id,
+                "name": account.name,
+                "external_id": account.external_id,
+                "models": models.len(),
+                "quota": quota,
+                "restart_required": false,
+            }))
+        }
+        Err(error) => json_error(&error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comate license import
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct ComateSessionRequest {
+    /// The whole seed (`key=value` lines): license / username.
+    pub seed: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Import a Comate license and probe the model catalogue (read-only) before
+/// storing anything. A rejected license never reaches the DB.
+pub async fn import_comate_session(
+    State(state): State<AdminState>,
+    Json(request): Json<ComateSessionRequest>,
+) -> Response {
+    let credential = match crate::providers::comate::ComateCredential::from_seed(&request.seed) {
+        Ok(credential) => credential,
+        Err(error) => return json_error(&error),
+    };
+    let key = ProviderKey::new(ProviderKind::Comate, Region::Cn);
+    let Some(provider) = state.registry.get(&key) else {
+        return json_error(&GatewayError::new(
+            ErrorKind::NoCapacity,
+            "provider comate is not enabled in the configuration; add a [[providers]] block with kind = \"comate\" and restart",
+        ));
+    };
+    let candidate = crate::accounts::Credential::from_value(credential.to_json());
+    let models = match provider.list_models(&candidate).await {
+        Ok(models) if !models.is_empty() => models,
+        Ok(_) => {
+            return json_error(&GatewayError::new(
+                ErrorKind::NoCapacity,
+                "Comate returned an empty model catalogue for this license",
+            ))
+        }
+        Err(error) => return json_error(&error),
+    };
+    match account::upsert_comate_credential(&state.accounts, &credential, request.name.as_deref())
+        .await
+    {
+        Ok(account) => json_ok(json!({
+            "account_id": account.id,
+            "name": account.name,
+            "external_id": account.external_id,
+            "models": models.len(),
+            "restart_required": false,
+        })),
+        Err(error) => json_error(&error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raccoon session import
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct RaccoonSessionRequest {
+    /// The browser session JWT (`xhx_token`) or a whole Cookie header. A
+    /// desktop-login access token is also accepted; pass `refresh_token` too
+    /// when the desktop `auth.json` carries one.
+    #[serde(alias = "session")]
+    pub token: String,
+    #[serde(default, alias = "userid")]
+    pub uid: Option<String>,
+    /// Desktop-login refresh token: when present the account renews itself
+    /// instead of needing a re-import every ~2 h.
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Import a Raccoon browser session and probe the model catalogue (read-only)
+/// before storing anything. A bad or expired token never reaches the DB.
+pub async fn import_raccoon_session(
+    State(state): State<AdminState>,
+    Json(request): Json<RaccoonSessionRequest>,
+) -> Response {
+    let mut value = json!({ "token": request.token.trim() });
+    if let Some(uid) = request
+        .uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        value["uid"] = json!(uid);
+    }
+    if let Some(refresh) = request
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        value["refresh_token"] = json!(refresh);
+    }
+    if let Some(expires_at) = request.expires_at {
+        value["expires_at"] = json!(expires_at);
+    }
+    let credential = match crate::providers::raccoon::RaccoonCredential::from_value(&value) {
+        Ok(credential) => credential,
+        Err(error) => return json_error(&error),
+    };
+    let key = ProviderKey::new(ProviderKind::Raccoon, Region::Cn);
+    let Some(provider) = state.registry.get(&key) else {
+        return json_error(&GatewayError::new(
+            ErrorKind::NoCapacity,
+            "provider raccoon is not enabled in the configuration; add a [[providers]] block \
+             with kind = \"raccoon\" and restart",
+        ));
+    };
+    let candidate = crate::accounts::Credential::from_value(json!({
+        "access_token": credential.access_token,
+        "uid": credential.uid,
+    }));
+    let models = match provider.list_models(&candidate).await {
+        Ok(models) if !models.is_empty() => models,
+        Ok(_) => {
+            return json_error(&GatewayError::new(
+                ErrorKind::NoCapacity,
+                "Raccoon returned an empty model catalogue for this token",
+            ))
+        }
+        Err(error) => return json_error(&error),
+    };
+    // Learn the device this session is actually bound to and persist it, so
+    // later chats reuse the account's real identity instead of a synthesized
+    // one (a synthetic device is a risk signal: code 200109). Read-only probe;
+    // a failure here only means the device stays unknown, never a hard error.
+    let credential = {
+        let http = crate::providers::raccoon::RaccoonHttp::new(reqwest::Client::new());
+        match http.visit(&credential).await {
+            Ok(value) => {
+                let (device, session) =
+                    crate::providers::raccoon::credential::trusted_device(&value);
+                credential.with_device(device, session)
+            }
+            Err(_) => credential,
+        }
+    };
+    match account::upsert_raccoon_credential(&state.accounts, &credential, request.name.as_deref())
+        .await
+    {
+        Ok(account) => {
+            // Prime the points ledger so the account list shows the balance
+            // right away.
             let quota = match refresh_quota_for(&state, &account).await {
                 Ok(snapshot) => json!({
                     "unit": snapshot.unit.as_str(),

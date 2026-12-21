@@ -30,6 +30,8 @@ pub struct NewRequestLog {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub latency_ms: i64,
+    /// Concrete upstream model behind an alias, when reported (DuMate).
+    pub real_model: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +51,7 @@ pub struct RequestLog {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub latency_ms: i64,
+    pub real_model: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -84,8 +87,8 @@ impl RequestLogRepo {
         sqlx::query(
             "INSERT INTO request_logs (request_id, provider, provider_kind, region, account_id, \
              api_key_id, model_alias, upstream_model, api, stream, http_status, error_category, \
-             input_tokens, output_tokens, latency_ms, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             input_tokens, output_tokens, latency_ms, real_model, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&log.request_id)
         .bind(&log.provider)
@@ -102,6 +105,7 @@ impl RequestLogRepo {
         .bind(log.input_tokens)
         .bind(log.output_tokens)
         .bind(log.latency_ms)
+        .bind(&log.real_model)
         .bind(encode_ts(Utc::now()))
         .execute(&self.pool)
         .await
@@ -113,7 +117,7 @@ impl RequestLogRepo {
         let rows = sqlx::query(
             "SELECT request_id, provider, provider_kind, region, account_id, api_key_id, \
              model_alias, upstream_model, api, stream, http_status, error_category, input_tokens, \
-             output_tokens, latency_ms, created_at FROM request_logs \
+             output_tokens, latency_ms, real_model, created_at FROM request_logs \
              ORDER BY id DESC LIMIT ?",
         )
         .bind(clamp_limit(limit))
@@ -189,7 +193,7 @@ impl RequestLogRepo {
         let rows = sqlx::query(
             "SELECT request_id, provider, provider_kind, region, account_id, api_key_id, \
              model_alias, upstream_model, api, stream, http_status, error_category, input_tokens, \
-             output_tokens, latency_ms, created_at FROM request_logs \
+             output_tokens, latency_ms, real_model, created_at FROM request_logs \
              WHERE http_status >= 400 ORDER BY id DESC LIMIT ?",
         )
         .bind(clamp_limit(limit))
@@ -227,6 +231,7 @@ fn map_row(row: &sqlx::sqlite::SqliteRow) -> Result<RequestLog, GatewayError> {
         input_tokens: row.try_get("input_tokens").map_err(storage_error)?,
         output_tokens: row.try_get("output_tokens").map_err(storage_error)?,
         latency_ms: row.try_get("latency_ms").map_err(storage_error)?,
+        real_model: row.try_get("real_model").map_err(storage_error)?,
         created_at: decode_ts(
             &row.try_get::<String, _>("created_at")
                 .map_err(storage_error)?,

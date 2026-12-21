@@ -54,6 +54,9 @@ fn help_lists_every_command() {
         "config-example",
         "import-lingxi",
         "import-dumate",
+        "import-comate",
+        "import-teleagent",
+        "import-raccoon",
     ] {
         assert!(text.contains(command), "{command} missing from help");
     }
@@ -118,6 +121,85 @@ fn parses_the_dumate_import_command() {
             assert_eq!(name.as_deref(), Some("DuMate 主号"));
         }
         other => panic!("expected ImportDumate, got {other:?}"),
+    }
+}
+
+#[test]
+fn parses_the_comate_import_command() {
+    let cli = Cli::try_parse_from([
+        "polygate",
+        "import-comate",
+        "--seed-file",
+        "cseed.txt",
+        "--name",
+        "Comate 主号",
+    ])
+    .expect("parse import-comate");
+    match cli.command {
+        Command::ImportComate { seed_file, name } => {
+            assert_eq!(seed_file, PathBuf::from("cseed.txt"));
+            assert_eq!(name.as_deref(), Some("Comate 主号"));
+        }
+        other => panic!("expected ImportComate, got {other:?}"),
+    }
+}
+
+#[test]
+fn parses_the_raccoon_import_command() {
+    let cli = Cli::try_parse_from([
+        "polygate",
+        "import-raccoon",
+        "--seed-file",
+        "raccoon-account.json",
+    ])
+    .expect("parse import-raccoon");
+    match cli.command {
+        Command::ImportRaccoon { seed_file, name } => {
+            assert_eq!(seed_file, PathBuf::from("raccoon-account.json"));
+            assert!(name.is_none());
+        }
+        other => panic!("expected ImportRaccoon, got {other:?}"),
+    }
+}
+
+#[test]
+fn parses_the_teleagent_import_command() {
+    let cli = Cli::try_parse_from(["polygate", "import-teleagent", "--seed-file", "ta.txt"])
+        .expect("parse import-teleagent");
+    match cli.command {
+        Command::ImportTeleagent { seed_file, name } => {
+            assert_eq!(seed_file, PathBuf::from("ta.txt"));
+            assert!(name.is_none());
+        }
+        other => panic!("expected ImportTeleagent, got {other:?}"),
+    }
+}
+
+#[test]
+fn teleagent_seeds_parse_key_value() {
+    let seed = "token=Em9xR4:aaa.bbb.ccc
+device_id=d1
+install_id=i1
+app_version=3.2.0-rc.3
+user=v1_public_1
+";
+    let credential = super::teleagent_credential_from_seed(seed).expect("seed");
+    assert_eq!(credential.device_id, "d1");
+    assert_eq!(credential.app_version, "3.2.0-rc.3");
+}
+
+#[test]
+fn raccoon_seeds_parse_as_json_key_value_or_bare_token() {
+    let claims = "x.eyJzdWIiOiJ1LTciLCJleHAiOjE4MDAwMDAwMDB9.y";
+    for seed in [
+        format!(r#"{{"token":"{claims}"}}"#),
+        format!("token={claims}"),
+        claims.to_string(),
+    ] {
+        let credential = super::raccoon_credential_from_seed(&seed).expect("parse seed");
+        assert_eq!(credential.access_token, claims);
+        assert_eq!(credential.uid, "u-7");
+        assert_eq!(credential.expires_at, 1_800_000_000);
     }
 }
 

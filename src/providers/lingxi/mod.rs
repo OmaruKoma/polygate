@@ -16,10 +16,11 @@ pub mod credential;
 mod error;
 mod events;
 pub mod http;
+pub mod login;
 mod models;
 mod provider;
 mod quota;
-mod region;
+pub mod region;
 
 pub use credential::LingxiCredential;
 pub use http::LingxiHttp;

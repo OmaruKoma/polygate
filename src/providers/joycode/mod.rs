@@ -26,5 +26,5 @@ pub mod region;
 
 pub use credential::JoycodeCredential;
 pub use http::JoycodeHttp;
-pub use login::{start_login, LoginHandlerState};
+pub use login::{begin, begin_with_random_port, code_from_callback, LoginSecrets, LoginStart};
 pub use provider::JoycodeProvider;

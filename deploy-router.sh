@@ -15,7 +15,9 @@ cargo zigbuild --release --target aarch64-unknown-linux-musl
 scp -q -i "$KEY" "$BIN" "$ROUTER:/tmp/polygate.new"
 ssh -i "$KEY" "$ROUTER" '
   set -e
-  cp /usr/bin/polygate /usr/bin/polygate.bak-$(date +%Y%m%d-%H%M%S)
+  # One rolling backup slot: overwrite the previous binary each deploy instead of
+  # piling up dated .bak files (the router overlay is only ~2 GB).
+  cp /usr/bin/polygate /usr/bin/polygate.prev
   /etc/init.d/polygate stop
   mv /tmp/polygate.new /usr/bin/polygate
   chmod +x /usr/bin/polygate

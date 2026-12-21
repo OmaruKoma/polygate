@@ -28,10 +28,18 @@ pub struct LogContext {
     pub upstream_model: String,
     pub api: &'static str,
     pub stream: bool,
+    /// Set after the response when the provider reports the real routed model.
+    pub real_model: Option<String>,
     pub started: Instant,
 }
 
 impl LogContext {
+    /// Attach the concrete upstream model a provider reported for this request.
+    pub fn with_real_model(mut self, real_model: Option<String>) -> Self {
+        self.real_model = real_model;
+        self
+    }
+
     pub async fn write(self, status: u16, error: Option<ErrorKind>, input: i64, output: i64) {
         let latency_ms = i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let event = NewRequestLog {
@@ -50,6 +58,7 @@ impl LogContext {
             input_tokens: input,
             output_tokens: output,
             latency_ms,
+            real_model: self.real_model,
         };
         if let Err(error) = self.storage.request_logs().record(&event).await {
             tracing::warn!(error = %error.message, "could not record request log");
@@ -148,6 +157,7 @@ mod tests {
             upstream_model: "upstream".into(),
             api: "chat",
             stream: true,
+            real_model: None,
             started: Instant::now(),
         }
     }

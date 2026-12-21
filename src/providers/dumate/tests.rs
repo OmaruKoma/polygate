@@ -28,10 +28,9 @@ fn credential() -> Credential {
 }
 
 fn expiring_credential() -> Credential {
-    Credential::from_value(json!({
-        "access_token": "old",
-        "expires_at": 1,
-    }))
+    Credential::from_value(
+        json!({"access_token": "old", "account_id": "acc", "device_id": "1|windows.abc", "expires_at": 1}),
+    )
 }
 
 fn provider(base: &str) -> DumateProvider {
@@ -224,6 +223,26 @@ async fn a_rate_limited_upstream_is_rate_limited() {
     assert_eq!(error.kind, ErrorKind::RateLimited);
 }
 
+/// An account-level rate limit carries `Guard-Retry-After-Ms`; the adapter must
+/// surface it as `retry_after` seconds so the scheduler can park the account.
+#[tokio::test]
+async fn an_account_rate_limit_carries_the_guard_retry_hint() {
+    let server = spawn_server(|_: &Recorded| {
+        Reply::json(
+            429,
+            r#"{"error":{"code":"user_rate_limit_exceeded","message":"用户级限流","type":"rate_limit_exceeded"}}"#,
+        )
+        .with_header("Guard-Retry-After-Ms", "31400000")
+    })
+    .await;
+    let error = provider(&server.base_url)
+        .chat(&credential(), chat_request("glm-5"))
+        .await
+        .expect_err("rate limited");
+    assert_eq!(error.kind, ErrorKind::RateLimited);
+    assert_eq!(error.retry_after, Some(31_400));
+}
+
 #[tokio::test]
 async fn an_expired_bearer_is_refused_without_a_request() {
     let server = spawn_server(|_: &Recorded| Reply::json(200, completion().to_string())).await;
@@ -258,4 +277,143 @@ async fn the_quota_ledger_is_the_baidu_points_balance() {
     .expect("parse");
     assert_eq!(parsed.remaining, Some(10156.02));
     assert_eq!(parsed.status, crate::quota::QuotaStatus::Known);
+}
+
+// ---------------------------------------------------------------------------
+// Automatic bearer refresh from the console cookie
+// ---------------------------------------------------------------------------
+
+use crate::providers::CredentialStore;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct MemoryStore {
+    current: parking_lot::Mutex<(Credential, i64)>,
+    updates: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl CredentialStore for MemoryStore {
+    async fn update_credential(
+        &self,
+        _account_id: &str,
+        expected_revision: i64,
+        credential: &Credential,
+    ) -> Result<i64, crate::error::GatewayError> {
+        self.updates.fetch_add(1, Ordering::SeqCst);
+        *self.current.lock() = (credential.clone(), expected_revision + 1);
+        Ok(expected_revision + 1)
+    }
+    async fn load_credential(
+        &self,
+        _account_id: &str,
+    ) -> Result<Option<(Credential, i64)>, crate::error::GatewayError> {
+        Ok(Some(self.current.lock().clone()))
+    }
+}
+
+use std::sync::Arc;
+
+fn expiring_with_cookie() -> Credential {
+    Credential::from_value(json!({
+        "access_token": "stale-bearer",
+        "account_id": "94e2888425cf4a3a9a4185a2aad5116a",
+        "device_id": "1|windows.abc",
+        "console_cookie": "BDUSS=x; STOKEN=y",
+        "expires_at": 1, // long past: forces a refresh
+    }))
+}
+
+/// A bearer close to expiry is re-minted from the console cookie before use, and
+/// the new bearer is persisted (so the next request does not re-mint).
+#[tokio::test]
+async fn an_expiring_bearer_is_reminted_and_persisted() {
+    let server = spawn_server(|request| match request.path() {
+        "/api/dumate/app/token/get" => Reply::json(
+            200,
+            json!({"result": {"token": "fresh-bearer", "expired_at": "2099-01-01T00:00:00Z"}})
+                .to_string(),
+        ),
+        CHAT => Reply::json(
+            200,
+            json!({
+                "id": "resp-1", "model": "glm-5",
+                "choices": [{"finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "pong"}}]
+            })
+            .to_string(),
+        ),
+        _ => Reply::json(404, "{}"),
+    })
+    .await;
+
+    let updates = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(MemoryStore {
+        current: parking_lot::Mutex::new((expiring_with_cookie(), 0)),
+        updates: Arc::clone(&updates),
+    });
+    let provider = provider("unused")
+        .with_mock(server.base_url.clone())
+        .with_credentials_store(Arc::clone(&store) as Arc<dyn CredentialStore>);
+    let context = crate::providers::ProviderContext {
+        account_id: Some("acc-1".into()),
+        credential_revision: Some(0),
+        ..Default::default()
+    };
+
+    provider
+        .chat_with_context(&context, &expiring_with_cookie(), chat_request("glm-5"))
+        .await
+        .expect("chat");
+
+    // The mint happened and the bearer was persisted with CAS.
+    assert_eq!(updates.load(Ordering::SeqCst), 1);
+    // The chat used the fresh bearer, not the stale one.
+    let chat = server
+        .requests()
+        .into_iter()
+        .find(|r| r.path() == CHAT)
+        .expect("chat request");
+    assert_eq!(chat.header("authorization"), Some("Bearer fresh-bearer"));
+    // The cookie is forwarded to the mint call.
+    let mint = server
+        .requests()
+        .into_iter()
+        .find(|r| r.path() == "/api/dumate/app/token/get")
+        .expect("mint request");
+    assert!(mint.header("cookie").unwrap_or("").contains("BDUSS="));
+}
+
+/// Without a console cookie there is nothing to mint from; an expired bearer is
+/// reported honestly instead of looping on a refresh that cannot succeed.
+#[tokio::test]
+async fn an_expired_bearer_without_cookie_is_refused_not_re_minted() {
+    let server = spawn_server(|_| Reply::json(404, "{}")).await;
+    let store = Arc::new(MemoryStore {
+        current: parking_lot::Mutex::new((
+            Credential::from_value(
+                json!({"access_token": "old", "account_id": "acc", "device_id": "1|windows.abc", "expires_at": 1}),
+            ),
+            0,
+        )),
+        updates: Arc::new(AtomicUsize::new(0)),
+    });
+    let provider = provider("unused")
+        .with_mock(server.base_url.clone())
+        .with_credentials_store(Arc::clone(&store) as Arc<dyn CredentialStore>);
+    let context = crate::providers::ProviderContext {
+        account_id: Some("acc-1".into()),
+        ..Default::default()
+    };
+    let raw = Credential::from_value(
+        json!({"access_token": "old", "account_id": "acc", "device_id": "1|windows.abc", "expires_at": 1}),
+    );
+    let error = provider
+        .chat_with_context(&context, &raw, chat_request("glm-5"))
+        .await
+        .expect_err("expired, no cookie");
+    assert_eq!(error.kind, ErrorKind::AuthExpired);
+    assert!(
+        server.requests().is_empty(),
+        "no upstream call for a dead bearer"
+    );
 }

@@ -24,7 +24,7 @@ use axum::Router;
 use chrono::Utc;
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::account_service::{AccountCredentialStore, AccountService, AuthorizationContext};
 use crate::admin::{self, AdminState};
@@ -33,7 +33,8 @@ use crate::checkin::{
     AuthRefreshHook, AuthRefreshRequest, CheckinExecutor, CheckinScheduler, CheckinService,
     CodeArtsCheckinExecutor, DumateCheckinExecutor, LingxiCheckinExecutor, LoomyCheckinExecutor,
     MockCheckinExecutor, OfficeAceCheckinExecutor, QoderCheckinExecutor, QuotaRefreshHook,
-    QuotaRefreshRequest, RoutingCheckinExecutor, TraeCheckinExecutor, WorkbuddyCheckinExecutor,
+    QuotaRefreshRequest, RaccoonCheckinExecutor, RoutingCheckinExecutor, TraeCheckinExecutor,
+    WorkbuddyCheckinExecutor,
 };
 use crate::config::{Config, ProviderConfig, ProviderKind, Region};
 use crate::error::{ErrorKind, GatewayError};
@@ -113,7 +114,16 @@ impl Gateway {
             accounts.clone(),
             LimitPolicy::codearts(),
         )?
-        .with_codearts_policy(codearts_limit_policy(&config)?)?;
+        .with_codearts_policy(codearts_limit_policy(&config)?)?
+        .with_provider_intervals(
+            std::time::Duration::from_millis(config.scheduler.min_account_interval_ms),
+            config
+                .scheduler
+                .account_interval_ms
+                .iter()
+                .map(|(id, ms)| (id.clone(), std::time::Duration::from_millis(*ms)))
+                .collect(),
+        );
         let registry = Arc::new(build_registry(&config, &accounts)?);
         // Rotation/weights/quota/cooldown live in the scheduler; the session
         // router keeps stickiness and per-account concurrency.
@@ -171,6 +181,7 @@ impl Gateway {
         .with_catalog_handle(catalog.clone())
         .with_cors_origins(config.server.cors_origins.clone())
         .with_max_body_bytes(config.server.max_body_bytes)
+        .with_model_list(config.server.model_list)
         .with_router(router)
         .with_model_routes(model_routes, (*storage).clone());
 
@@ -260,6 +271,7 @@ impl Gateway {
     ) -> Result<(), GatewayError> {
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let retention_task = self.spawn_log_retention(stop_rx.clone());
+        let recheck_task = self.spawn_account_recheck(stop_rx.clone());
         let scheduler = self.checkin_scheduler.clone();
         let scheduler_task = tokio::spawn(async move {
             let mut stop_rx = stop_rx;
@@ -284,9 +296,139 @@ impl Gateway {
                 warn!(error = %error, "request-log retention task failed");
             }
         }
+        if let Some(task) = recheck_task {
+            if let Err(error) = task.await {
+                warn!(error = %error, "account recheck task failed");
+            }
+        }
         info!("http server stopped; closing database pool");
         self.storage.close().await;
         result.map_err(|e| GatewayError::internal(format!("http server failed: {e}")))
+    }
+
+    /// Periodic account health sweep (Raccoon and DuMate today).
+    ///
+    /// Recovers states a request path cannot:
+    /// * a **restricted** Raccoon account (risk-control flag) is re-probed so
+    ///   the upstream's automatic lift is noticed without an operator click.
+    ///   The account is skipped while a retry is not due, so a flagged session
+    ///   is never hammered (which is what extends the flag);
+    /// * an **expired** DuMate account is re-probed, and because the adapter's
+    ///   `auth_status_with_context` re-mints the bearer from the stored console
+    ///   cookie, a working account comes back without a re-import. Without this
+    ///   a single wrong-model 403 used to park a healthy account forever;
+    /// * a **renewable** credential inside its refresh window is rotated early,
+    ///   so a 30-day IAM chain does not die idle between two conversations.
+    ///
+    /// A failed probe keeps the stored status; only a real answer changes it.
+    /// Runs every 10 minutes; the first pass is delayed so startup discovery
+    /// finishes first.
+    fn spawn_account_recheck(
+        &self,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let registry = Arc::clone(&self.registry);
+        let accounts = self.accounts.clone();
+        if !registry.keys().iter().any(|key| sweep_covers(key.kind)) {
+            return None;
+        }
+        Some(tokio::spawn(async move {
+            // Let startup discovery and the first requests settle.
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(120)) => {}
+                _ = stop.wait_for(|stop| *stop) => return,
+            }
+            loop {
+                for key in registry.keys() {
+                    if !sweep_covers(key.kind) {
+                        continue;
+                    }
+                    let Some(provider) = registry.get(&key) else {
+                        continue;
+                    };
+                    let Ok(list) = accounts.list_by_provider(key.kind, key.region).await else {
+                        continue;
+                    };
+                    for account in list {
+                        if !account.enabled {
+                            continue;
+                        }
+                        // Raccoon: refresh the bound device's last-seen the way
+                        // the desktop client does. Read-mostly and only for a
+                        // dispatchable session (never poke a flagged one).
+                        if key.kind == ProviderKind::Raccoon
+                            && account.auth_status.is_dispatchable()
+                        {
+                            if let Ok(context) = accounts.authorization_context(&account.id).await {
+                                if let Some(credential) = context.credential {
+                                    if let Ok(parsed) = crate::providers::raccoon::RaccoonCredential::from_credential(&credential) {
+                                        let http = crate::providers::raccoon::RaccoonHttp::new(
+                                            provider_http_client(),
+                                        );
+                                        if let Err(error) = http.heartbeat(&parsed).await {
+                                            debug!(
+                                                account = %account.id,
+                                                error = %error.message,
+                                                "raccoon device heartbeat failed"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !needs_recheck(&account) {
+                            continue;
+                        }
+                        let Ok(context) = accounts.authorization_context(&account.id).await else {
+                            continue;
+                        };
+                        let Some(credential) = context.credential else {
+                            continue;
+                        };
+                        let provider_context = crate::providers::ProviderContext {
+                            account_id: Some(account.id.clone()),
+                            credential_revision: context.credential_revision,
+                            ..Default::default()
+                        };
+                        match provider
+                            .auth_status_with_context(&provider_context, &credential)
+                            .await
+                        {
+                            Ok(status) if account.auth_status.can_transition_to(status) => {
+                                if let Err(error) =
+                                    accounts.record_auth_status(&account.id, status, None).await
+                                {
+                                    warn!(
+                                        account = %account.id,
+                                        error = %error.message,
+                                        "could not persist the rechecked auth status"
+                                    );
+                                } else if status != account.auth_status {
+                                    info!(
+                                        account = %account.id,
+                                        from = account.auth_status.as_str(),
+                                        to = status.as_str(),
+                                        "account auth status changed by the periodic recheck"
+                                    );
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                debug!(
+                                    account = %account.id,
+                                    error = %error.message,
+                                    "periodic auth recheck failed; keeping the stored status"
+                                );
+                            }
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(10 * 60)) => {}
+                    _ = stop.wait_for(|stop| *stop) => break,
+                }
+            }
+        }))
     }
 
     /// Purge request logs older than `metrics.log_retention_days` at startup and
@@ -317,6 +459,36 @@ impl Gateway {
                 }
             }
         }))
+    }
+}
+
+/// Providers whose accounts the periodic sweep re-probes.
+///
+/// Raccoon: recover from a risk-control flag once the upstream lifts it.
+/// DuMate: a wrong-model 403 (`model_access_denied`) must not park a healthy
+/// account forever; the adapter re-mints from the console cookie on probe, so a
+/// sweep also recovers a genuinely expired bearer without a re-import.
+fn sweep_covers(kind: ProviderKind) -> bool {
+    matches!(kind, ProviderKind::Raccoon | ProviderKind::Dumate)
+}
+
+/// Whether the periodic sweep should re-probe this account.
+///
+/// * `Restricted` (risk-control flag): retry once the backoff window has passed
+///   since the last probe, so an automatic upstream lift is noticed. A six-hour
+///   gate matches the reference implementation's 4 h park plus slack.
+/// * `Expired` / `RefreshRequired`: retry every sweep, so a rotated chain is
+///   picked up; the provider's `auth_status_with_context` persists the refresh.
+/// * anything else is left alone.
+fn needs_recheck(account: &crate::accounts::Account) -> bool {
+    use crate::accounts::AuthStatus;
+    match account.auth_status {
+        AuthStatus::Restricted => account
+            .auth_checked_at
+            .map(|at| (Utc::now() - at).num_hours() >= 6)
+            .unwrap_or(true),
+        AuthStatus::Expired | AuthStatus::RefreshRequired => true,
+        _ => false,
     }
 }
 
@@ -634,6 +806,40 @@ fn build_registry(
                 )));
                 registry.register(Arc::new(lingxi))?;
             }
+            ProviderKind::Raccoon => {
+                // One deployment; the browser session JWT is issued for it only.
+                if !crate::providers::raccoon::region::supported(provider.region) {
+                    return Err(GatewayError::config(
+                        "provider raccoon has no international deployment; use region = \"cn\"",
+                    ));
+                }
+                let client = provider_http_client();
+                let raccoon = match provider.base_url.as_deref() {
+                    Some(base) => crate::providers::raccoon::RaccoonProvider::with_base(
+                        provider.provider_id(),
+                        provider.region,
+                        provider.verification(),
+                        client,
+                        base,
+                    ),
+                    None => crate::providers::raccoon::RaccoonProvider::new(
+                        provider.provider_id(),
+                        provider.region,
+                        provider.verification(),
+                        client,
+                    ),
+                }
+                // Desktop-login imports carry a refresh pair, so an expiring
+                // token rotates in-process and persists through CAS.
+                .with_credentials_store(Arc::new(AccountCredentialStore::new(
+                    accounts.credentials().clone(),
+                )))
+                .with_client_identity(
+                    option(provider, "raccoon.client_version"),
+                    option(provider, "raccoon.user_agent"),
+                );
+                registry.register(Arc::new(raccoon))?;
+            }
             ProviderKind::Dumate => {
                 // One deployment; the cloud gateway host is CN-only.
                 if !crate::providers::dumate::DumateProvider::region_supported(provider.region) {
@@ -656,7 +862,10 @@ fn build_registry(
                         provider.verification(),
                         client,
                     ),
-                };
+                }
+                .with_credentials_store(Arc::new(AccountCredentialStore::new(
+                    accounts.credentials().clone(),
+                )));
                 registry.register(Arc::new(dumate))?;
             }
             ProviderKind::Workbuddy => {
@@ -705,6 +914,31 @@ fn build_registry(
                 .with_ug_device_id(option(provider, "checkin.device_id"))
                 .with_identity(identity(provider)?);
                 registry.register(Arc::new(trae))?;
+            }
+            ProviderKind::Comate => {
+                // One public deployment; Ask-mode chat with prompt-projected tools.
+                if !crate::providers::comate::ComateProvider::region_supported(provider.region) {
+                    return Err(GatewayError::config(
+                        "provider comate has only one deployment; use region = \"cn\"",
+                    ));
+                }
+                let client = provider_http_client();
+                let comate = match provider.base_url.as_deref() {
+                    Some(base) => crate::providers::comate::ComateProvider::with_base(
+                        provider.provider_id(),
+                        provider.region,
+                        provider.verification(),
+                        client,
+                        base,
+                    ),
+                    None => crate::providers::comate::ComateProvider::new(
+                        provider.provider_id(),
+                        provider.region,
+                        provider.verification(),
+                        client,
+                    ),
+                };
+                registry.register(Arc::new(comate))?;
             }
         }
     }
@@ -829,6 +1063,22 @@ fn build_checkin_executor(config: &Config) -> Result<Arc<dyn CheckinExecutor>, G
                     ProviderKind::Dumate,
                     provider.region,
                     Arc::new(DumateCheckinExecutor::new(
+                        claim_enabled,
+                        provider_http_client(),
+                    )),
+                );
+            }
+            ProviderKind::Raccoon => {
+                // Raccoon's daily grant is the desktop login bonus; claiming it
+                // is a write, so it stays opt-in (`checkin.claim_enabled`). With
+                // the flag off the executor only reads the ledger.
+                let claim_enabled = option(provider, "checkin.claim_enabled")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                routing = routing.with(
+                    ProviderKind::Raccoon,
+                    provider.region,
+                    Arc::new(RaccoonCheckinExecutor::with_claim(
+                        provider.region,
                         claim_enabled,
                         provider_http_client(),
                     )),

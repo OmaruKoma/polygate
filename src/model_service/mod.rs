@@ -549,11 +549,25 @@ pub async fn list_aliases(
 
 /// JSON list item for `GET /v1/models`, mirroring the native entries. Returns
 /// `None` when no target is currently usable.
-pub fn alias_model_json(view: &AliasView, registry: &ProviderRegistry) -> Option<Value> {
+///
+/// Context window: an alias fans out to several upstreams that disagree on the
+/// window (a 180k Qoder model next to a 1M one). The advertised value is the
+/// **smallest** declared window across the usable targets, because a client
+/// that trusts the largest would send a prompt the narrower target must reject.
+/// Targets that publish no window do not vote: the alias reports `null`
+/// instead of an invented number, and dispatch still refuses to send more than
+/// a target declared.
+pub fn alias_model_json(
+    view: &AliasView,
+    registry: &ProviderRegistry,
+    catalog: &ModelCatalog,
+) -> Option<Value> {
     let mut data = Vec::new();
     let mut tools = false;
     let mut streaming = false;
     let mut vision = false;
+    let mut window: Option<u64> = None;
+    let mut max_output: Option<u64> = None;
     for target in view
         .targets
         .iter()
@@ -568,6 +582,10 @@ pub fn alias_model_json(view: &AliasView, registry: &ProviderRegistry) -> Option
         tools |= caps.tools;
         streaming |= caps.streaming;
         vision |= caps.vision;
+        let (target_window, target_max_output) =
+            catalog.model_limits(&info.key(), &target.upstream_model);
+        window = max_defined(window, target_window);
+        max_output = min_defined(max_output, target_max_output);
         data.push(json!({
             "provider": target.provider,
             "kind": target.kind,
@@ -575,6 +593,8 @@ pub fn alias_model_json(view: &AliasView, registry: &ProviderRegistry) -> Option
             "upstream_model": target.upstream_model,
             "priority": target.priority,
             "weight": target.weight,
+            "context_window": target_window,
+            "max_output": target_max_output,
         }));
     }
     if data.is_empty() {
@@ -586,6 +606,8 @@ pub fn alias_model_json(view: &AliasView, registry: &ProviderRegistry) -> Option
         "created": 0,
         "owned_by": "polygate",
         "display_name": view.display_name.clone().unwrap_or_else(|| view.alias.clone()),
+        "context_window": window,
+        "max_output": max_output,
         "polygate": {
             "alias": true,
             "enabled": view.enabled,
@@ -598,6 +620,24 @@ pub fn alias_model_json(view: &AliasView, registry: &ProviderRegistry) -> Option
             }
         }
     }))
+}
+
+/// Smallest of two optional limits, keeping `None` only while both are unknown.
+fn min_defined(current: Option<u64>, candidate: Option<u64>) -> Option<u64> {
+    match (current, candidate) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, other) => other,
+    }
+}
+
+/// Largest of two optional limits, keeping `None` only while both are unknown.
+fn max_defined(current: Option<u64>, candidate: Option<u64>) -> Option<u64> {
+    match (current, candidate) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, other) => other,
+    }
 }
 
 #[cfg(test)]

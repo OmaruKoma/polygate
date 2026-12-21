@@ -49,6 +49,7 @@ fn policy(max_in_flight: usize, queue_timeout: Duration) -> LimitPolicy {
         window: Duration::ZERO,
         queue_timeout,
         serialize_session: true,
+        min_interval: std::time::Duration::ZERO,
     }
 }
 
@@ -108,8 +109,9 @@ where
         supports_vision: false,
     }]);
 
-    let sessions =
-        SessionBindingService::new(storage, accounts.clone(), policy).expect("session service");
+    let sessions = SessionBindingService::new(storage, accounts.clone(), policy)
+        .expect("session service")
+        .with_serialize_kinds(vec![ProviderKind::Qoder]);
     // Production only keeps bindings for CodeArts; these tests exercise that
     // sticky lease lifecycle and use Qoder as the streaming stand-in, so pin
     // the kind explicitly instead of relying on the default list.

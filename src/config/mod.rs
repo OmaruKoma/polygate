@@ -41,6 +41,40 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
     /// Allowed CORS origins for the web UI / API. Empty = same-origin only.
     pub cors_origins: Vec<String>,
+    /// What `GET /v1/models` advertises. `all` (default) lists aliases plus
+    /// every discovered native id. `aliases` lists only the multi-target
+    /// aliases: native ids still resolve (bare or `provider::model`), they are
+    /// just not advertised, which keeps a picker from offering the dozens of
+    /// duplicate rows the same upstream id produces across providers.
+    pub model_list: ModelListScope,
+}
+
+/// `server.model_list` values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelListScope {
+    /// Advertise aliases and every native catalogue id (historical behaviour).
+    #[default]
+    All,
+    /// Advertise only aliases; native ids stay callable but unlisted.
+    Aliases,
+}
+
+impl ModelListScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Aliases => "aliases",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "all" | "everything" => Some(Self::All),
+            "aliases" | "alias" | "alias_only" => Some(Self::Aliases),
+            _ => None,
+        }
+    }
 }
 
 impl Default for ServerConfig {
@@ -52,6 +86,7 @@ impl Default for ServerConfig {
             request_timeout_secs: 600,
             max_body_bytes: 16 * 1024 * 1024,
             cors_origins: Vec::new(),
+            model_list: ModelListScope::default(),
         }
     }
 }
@@ -126,8 +161,23 @@ pub struct SchedulerConfig {
     /// Exclude an account from scheduling when known remaining quota ratio is
     /// below this value. Unknown quota never excludes an account.
     pub quota_min_ratio: f64,
+    /// Auto-quarantine one (account, model) pair for this many seconds after
+    /// the upstream rejects it as unavailable (`ModelUnavailable`): the account
+    /// keeps serving its other models, so no manual per-target toggling is
+    /// needed. `0` disables the quarantine.
+    pub model_quarantine_secs: u64,
     /// Maximum number of sessions kept in the in-memory cache.
     pub session_cache_capacity: usize,
+    /// Minimum spacing between two upstream calls on the same account, in
+    /// milliseconds. `0` disables it. A client that resends a huge context in a
+    /// tight loop looks like machine traffic to an upstream risk engine even
+    /// when every request is legitimate; pacing the pool is the honest fix.
+    pub min_account_interval_ms: u64,
+    /// Account-specific overrides of `min_account_interval_ms`, keyed by
+    /// provider id (e.g. `raccoon-cn`). Sized for the providers whose risk
+    /// control watches request cadence; unlisted providers keep the global
+    /// value (usually 0 = no pacing).
+    pub account_interval_ms: std::collections::BTreeMap<String, u64>,
 }
 
 impl Default for SchedulerConfig {
@@ -141,7 +191,10 @@ impl Default for SchedulerConfig {
             cooldown_max_secs: 600,
             failure_threshold: 3,
             quota_min_ratio: 0.0,
+            model_quarantine_secs: 3600,
             session_cache_capacity: 10_000,
+            min_account_interval_ms: 0,
+            account_interval_ms: Default::default(),
         }
     }
 }
@@ -232,6 +285,8 @@ pub enum ProviderKind {
     Joycode,
     Lingxi,
     Dumate,
+    Raccoon,
+    Comate,
     Mock,
 }
 
@@ -250,6 +305,8 @@ impl ProviderKind {
             ProviderKind::Joycode => "joycode",
             ProviderKind::Lingxi => "lingxi",
             ProviderKind::Dumate => "dumate",
+            ProviderKind::Raccoon => "raccoon",
+            ProviderKind::Comate => "comate",
             ProviderKind::Mock => "mock",
         }
     }
@@ -267,6 +324,8 @@ impl ProviderKind {
             "joycode" => Some(ProviderKind::Joycode),
             "lingxi" => Some(ProviderKind::Lingxi),
             "dumate" => Some(ProviderKind::Dumate),
+            "raccoon" => Some(ProviderKind::Raccoon),
+            "comate" => Some(ProviderKind::Comate),
             "mock" => Some(ProviderKind::Mock),
             _ => None,
         }
@@ -285,6 +344,8 @@ impl ProviderKind {
             ProviderKind::Joycode => "京东科技 JoyCode",
             ProviderKind::Lingxi => "China Mobile Lingxi (灵犀AI助手)",
             ProviderKind::Dumate => "Baidu DuMate",
+            ProviderKind::Raccoon => "SenseTime Raccoon (商汤小浣熊)",
+            ProviderKind::Comate => "Baidu Comate (文心快码)",
             ProviderKind::Mock => "Mock (development)",
         }
     }
@@ -368,6 +429,10 @@ impl ProviderConfig {
     pub fn verification(&self) -> Verification {
         self.verification.unwrap_or(match self.kind {
             ProviderKind::Mock => Verification::Mock,
+            // Raccoon passed the full §13.4 matrix against a real account
+            // (auth, catalogue, chat, SSE, tools, quota, error+cancel), so it
+            // defaults to verified. An operator can still override it.
+            ProviderKind::Raccoon => Verification::Verified,
             _ => Verification::Experimental,
         })
     }
@@ -563,6 +628,13 @@ impl Config {
         if let Some(v) = env("POLYGATE_LOG_LEVEL") {
             file_cfg.logging.level = v;
         }
+        if let Some(v) = env("POLYGATE_MODEL_LIST") {
+            file_cfg.server.model_list = ModelListScope::parse(&v).ok_or_else(|| {
+                GatewayError::config(format!(
+                    "invalid POLYGATE_MODEL_LIST value `{v}` (use all or aliases)"
+                ))
+            })?;
+        }
         let mock_flag = match env("POLYGATE_MOCK_ENABLED") {
             Some(value) => Some(match value.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" | "on" => true,
@@ -712,6 +784,9 @@ impl Config {
         if self.scheduler.failure_threshold == 0 {
             self.scheduler.failure_threshold = 3;
         }
+        if self.scheduler.model_quarantine_secs > 7 * 24 * 3600 {
+            self.scheduler.model_quarantine_secs = 7 * 24 * 3600;
+        }
         let mut seen = std::collections::HashSet::new();
         for p in &self.providers {
             let id = p.provider_id();
@@ -832,6 +907,33 @@ mod tests {
             admin.codearts_intl_portal_url,
             "https://codearts.ap-southeast-1.huaweicloud.com"
         );
+    }
+
+    #[test]
+    fn model_list_scope_defaults_to_all_and_accepts_env() {
+        let config =
+            load_with("[auth]\napi_keys = [\"toml-key-0123456789\"]\n", &[]).expect("load");
+        assert_eq!(config.server.model_list, ModelListScope::All);
+
+        let toml =
+            "[server]\nmodel_list = \"aliases\"\n[auth]\napi_keys = [\"toml-key-0123456789\"]\n";
+        let config = load_with(toml, &[]).expect("file value");
+        assert_eq!(config.server.model_list, ModelListScope::Aliases);
+
+        let config = load_with(
+            "[auth]\napi_keys = [\"toml-key-0123456789\"]\n",
+            &[("POLYGATE_MODEL_LIST", "aliases")],
+        )
+        .expect("env override");
+        assert_eq!(config.server.model_list, ModelListScope::Aliases);
+
+        let err = load_with(
+            "[auth]\napi_keys = [\"toml-key-0123456789\"]\n",
+            &[("POLYGATE_MODEL_LIST", "everything-lol")],
+        )
+        .expect_err("bad scope");
+        assert_eq!(err.kind, ErrorKind::Config);
+        assert!(err.message.contains("POLYGATE_MODEL_LIST"), "{err}");
     }
 
     #[test]

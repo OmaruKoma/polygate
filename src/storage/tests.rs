@@ -146,7 +146,7 @@ async fn migration_is_idempotent() {
         .fetch_one(&store.pool)
         .await
         .unwrap();
-    assert_eq!(applied, 10);
+    assert_eq!(applied, 11);
 }
 
 #[tokio::test]
@@ -907,6 +907,7 @@ async fn request_log_summary_counts_failures_and_latency() {
             input_tokens: 1,
             output_tokens: 2,
             latency_ms: latency,
+            real_model: None,
         })
         .await
         .unwrap();
@@ -974,6 +975,7 @@ async fn api_keys_store_hashes_and_usage_is_attributed() {
                 input_tokens: 10,
                 output_tokens: 4,
                 latency_ms: 5,
+                real_model: None,
             })
             .await
             .unwrap();
@@ -997,6 +999,7 @@ async fn api_keys_store_hashes_and_usage_is_attributed() {
             input_tokens: 0,
             output_tokens: 0,
             latency_ms: 1,
+            real_model: None,
         })
         .await
         .unwrap();

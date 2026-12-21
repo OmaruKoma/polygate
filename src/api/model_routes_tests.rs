@@ -37,6 +37,14 @@ async fn routes_app_with_cn_fault(fault: Option<FaultInjection>) -> RoutesApp {
 }
 
 async fn routes_app_with_cn(reply: &str, fault: Option<FaultInjection>) -> RoutesApp {
+    routes_app_with_scope(reply, fault, crate::config::ModelListScope::All).await
+}
+
+async fn routes_app_with_scope(
+    reply: &str,
+    fault: Option<FaultInjection>,
+    scope: crate::config::ModelListScope,
+) -> RoutesApp {
     let mut cn_config = MockConfig {
         id: "mock-cn".into(),
         models: vec![UpstreamModel::new("shared")],
@@ -69,7 +77,67 @@ async fn routes_app_with_cn(reply: &str, fault: Option<FaultInjection>) -> Route
         catalog.clone(),
         ApiKeyAuth::new(vec![KEY.to_string()]).expect("key"),
     )
-    .with_model_routes(service, storage.clone());
+    .with_model_routes(service, storage.clone())
+    .with_model_list(scope);
+    RoutesApp {
+        app: router(state),
+        registry,
+        catalog,
+        storage,
+    }
+}
+
+fn windowed_model(id: &str, window: Option<u64>, max_output: Option<u64>) -> UpstreamModel {
+    UpstreamModel {
+        id: id.into(),
+        display_name: None,
+        context_window: window,
+        max_output,
+        supports_vision: false,
+    }
+}
+
+/// Two mock instances expose the same upstream id with different declared
+/// windows, so alias advertising and the dispatch guard can be exercised.
+async fn routes_app_with_windows(cn: Option<u64>, intl: Option<u64>) -> RoutesApp {
+    routes_app_with_windows_scope(cn, intl, crate::config::ModelListScope::All).await
+}
+
+async fn routes_app_with_windows_scope(
+    cn: Option<u64>,
+    intl: Option<u64>,
+    scope: crate::config::ModelListScope,
+) -> RoutesApp {
+    let cn = Arc::new(MockProvider::new(MockConfig {
+        id: "mock-cn".into(),
+        models: vec![windowed_model("shared", cn, Some(8192))],
+        reply: MockReply::fixed("from-cn"),
+        ..MockConfig::default()
+    }));
+    let intl = Arc::new(MockProvider::new(MockConfig {
+        id: "mock-intl".into(),
+        region: Region::Intl,
+        models: vec![windowed_model("shared", intl, Some(4096))],
+        reply: MockReply::fixed("from-intl"),
+        ..MockConfig::default()
+    }));
+    let registry = Arc::new(ProviderRegistry::new());
+    registry.register(cn).expect("register cn");
+    registry.register(intl).expect("register intl");
+    let catalog = super::ModelCatalog::discover(
+        &registry,
+        &crate::accounts::Credential::from_value(json!({})),
+    )
+    .await;
+    let storage = Storage::open_memory().await.expect("storage");
+    let service = Arc::new(ModelRouteService::new(storage.clone()));
+    let state = ApiState::new(
+        Arc::clone(&registry),
+        catalog.clone(),
+        ApiKeyAuth::new(vec![KEY.to_string()]).expect("key"),
+    )
+    .with_model_routes(service, storage.clone())
+    .with_model_list(scope);
     RoutesApp {
         app: router(state),
         registry,
@@ -534,4 +602,203 @@ async fn model_listing_includes_usable_aliases() {
         .collect();
     assert!(ids.contains(&"coding-auto"));
     assert!(ids.contains(&"shared"));
+}
+
+#[tokio::test]
+async fn alias_advertises_the_widest_window_and_the_tightest_output_cap() {
+    // A client must keep history the widest target can take (else it compacts
+    // too early), while the requested output has to fit *any* target that may
+    // own the session — so window=max, max_output=min.
+    let harness = routes_app_with_windows(Some(180_000), Some(1_000_000)).await;
+    add_target(
+        &harness,
+        "mixed-window",
+        "mock-cn",
+        "shared",
+        0,
+        Value::Null,
+    )
+    .await;
+    add_target(
+        &harness,
+        "mixed-window",
+        "mock-intl",
+        "shared",
+        0,
+        Value::Null,
+    )
+    .await;
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+        .body(Body::empty())
+        .expect("request");
+    let (status, body) = send(&harness.app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body).expect("json");
+    let alias = body["data"]
+        .as_array()
+        .expect("list")
+        .iter()
+        .find(|item| item["id"] == "mixed-window")
+        .expect("alias entry");
+    assert_eq!(alias["context_window"], json!(1_000_000));
+    assert_eq!(alias["max_output"], json!(4096));
+    let targets = alias["polygate"]["targets"].as_array().expect("targets");
+    let cn = targets
+        .iter()
+        .find(|target| target["provider"] == "mock-cn")
+        .expect("cn target");
+    assert_eq!(cn["context_window"], json!(180_000));
+}
+
+#[tokio::test]
+async fn alias_omits_the_window_when_no_target_declares_one() {
+    let harness = routes_app().await;
+    add_target(&harness, "windowless", "mock-cn", "shared", 0, Value::Null).await;
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+        .body(Body::empty())
+        .expect("request");
+    let (status, body) = send(&harness.app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body).expect("json");
+    let alias = body["data"]
+        .as_array()
+        .expect("list")
+        .iter()
+        .find(|item| item["id"] == "windowless")
+        .expect("alias entry");
+    assert!(alias["context_window"].is_null());
+    assert!(alias["max_output"].is_null());
+}
+
+#[tokio::test]
+async fn alias_scope_falls_back_to_native_ids_when_no_alias_exists() {
+    // An empty picker would strand a fresh deployment; with zero aliases the
+    // native list is what the client has to choose from.
+    let harness =
+        routes_app_with_scope("from-cn", None, crate::config::ModelListScope::Aliases).await;
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+        .body(Body::empty())
+        .expect("request");
+    let (status, body) = send(&harness.app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body).expect("json");
+    let ids: Vec<&str> = body["data"]
+        .as_array()
+        .expect("list")
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert!(!ids.is_empty(), "native fallback must not be empty");
+    assert!(ids.contains(&"shared"));
+}
+
+#[tokio::test]
+async fn alias_scope_hides_native_ids_but_keeps_them_callable() {
+    // `server.model_list = "aliases"` is a discovery filter only: the picker
+    // sees the multi-target aliases, while a pinned `provider::model` call and
+    // a bare unique native id still resolve.
+    let harness =
+        routes_app_with_scope("from-cn", None, crate::config::ModelListScope::Aliases).await;
+    add_target(&harness, "coding-auto", "mock-cn", "shared", 0, Value::Null).await;
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+        .body(Body::empty())
+        .expect("request");
+    let (status, body) = send(&harness.app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body).expect("json");
+    let ids: Vec<&str> = body["data"]
+        .as_array()
+        .expect("list")
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["coding-auto"], "only aliases are advertised");
+
+    // Resolution is untouched: the pinned form still answers.
+    assert_eq!(
+        reply_text(&harness, "mock-cn::shared", "hi").await,
+        "from-cn"
+    );
+    let (status, body) = send(&harness.app, chat("mock-intl::shared")).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+}
+
+#[tokio::test]
+async fn alias_scope_does_not_change_what_name_the_reply_echoes() {
+    // The response echoes the native id the caller asked for, exactly as it
+    // did when the id was still advertised.
+    let harness =
+        routes_app_with_scope("from-cn", None, crate::config::ModelListScope::Aliases).await;
+    let (status, body) = send(&harness.app, chat("mock-cn::shared")).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let body: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(body["model"], "shared");
+}
+
+#[tokio::test]
+async fn model_list_scope_parses_all_and_alias_spellings() {
+    use crate::config::ModelListScope;
+    assert_eq!(ModelListScope::parse("all"), Some(ModelListScope::All));
+    assert_eq!(
+        ModelListScope::parse(" aliases "),
+        Some(ModelListScope::Aliases)
+    );
+    assert_eq!(
+        ModelListScope::parse("alias_only"),
+        Some(ModelListScope::Aliases)
+    );
+    assert_eq!(ModelListScope::parse("both"), None);
+    assert_eq!(ModelListScope::default().as_str(), "all");
+}
+
+#[tokio::test]
+async fn dispatch_skips_a_target_whose_window_is_smaller_than_the_prompt() {
+    // 40k ASCII chars ≈ 10k estimated tokens. The primary target declares a
+    // 4k window, so it must be skipped in favour of the 1M one instead of
+    // letting the narrow upstream cut the stream halfway.
+    let harness = routes_app_with_windows(Some(4_000), Some(1_000_000)).await;
+    add_target(
+        &harness,
+        "narrow-first",
+        "mock-cn",
+        "shared",
+        10,
+        Value::Null,
+    )
+    .await;
+    add_target(
+        &harness,
+        "narrow-first",
+        "mock-intl",
+        "shared",
+        0,
+        Value::Null,
+    )
+    .await;
+    let reply = reply_text(&harness, "narrow-first", &"x".repeat(40_000)).await;
+    assert_eq!(reply, "from-intl");
+}
+
+#[tokio::test]
+async fn dispatch_still_tries_the_narrow_target_when_nothing_fits() {
+    // Every target declares a window smaller than the prompt. Dropping all of
+    // them would answer a local 404; instead the request is still attempted so
+    // the client gets the upstream's real refusal or a conservative window is
+    // proven wrong.
+    let harness = routes_app_with_windows(Some(4_000), Some(4_000)).await;
+    add_target(&harness, "all-narrow", "mock-cn", "shared", 0, Value::Null).await;
+    let reply = reply_text(&harness, "all-narrow", &"x".repeat(40_000)).await;
+    assert_eq!(reply, "from-cn");
 }

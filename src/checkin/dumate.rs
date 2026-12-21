@@ -281,7 +281,33 @@ impl CheckinExecutor for DumateCheckinExecutor {
             return Ok(CheckinOutcome::Unsupported);
         }
         let cookie = Self::cookie(authorization)?;
-        let info = self.info(&cookie).await?;
+        // The pre-read is a GET: if it fails, nothing was claimed and the day is
+        // definitively *not* done. Report `Failed` (auto-retryable) instead of
+        // letting the error path mark the day `Unknown`, which the scheduler
+        // never retries — that is how a single connect blip at 00:05 used to
+        // strand the whole day.
+        let info = match self.info(&cookie).await {
+            Ok(info) => info,
+            Err(error) if error.kind.blames_account() => {
+                // An auth rejection must reach the service's error path so the
+                // account is flagged, not be flattened into a retryable failure.
+                return Err(error);
+            }
+            Err(error) => {
+                let category = CheckinErrorCategory::from_error_kind(error.kind);
+                return Ok(CheckinOutcome::Failed {
+                    category,
+                    summary: format!(
+                        "DuMate daily bonus status could not be read ({}); nothing was \
+                         claimed, retrying",
+                        error.message
+                    )
+                    .chars()
+                    .take(200)
+                    .collect(),
+                });
+            }
+        };
         if has_issued(&info) {
             return Ok(CheckinOutcome::AlreadyCheckedIn {
                 summary: "DuMate reports today's login bonus as already claimed".into(),
@@ -454,6 +480,26 @@ mod tests {
             .requests()
             .iter()
             .all(|request| request.path() != CLAIM_PATH));
+    }
+
+    #[tokio::test]
+    async fn a_failed_pre_read_is_a_definitive_retryable_failure() {
+        // Nothing has been claimed when the read-only status GET fails, so the
+        // day must settle as `Failed` (auto-retryable), not `Unknown` (never
+        // retried). A closed port reproduces the connect blip seen at 00:05.
+        let executor =
+            DumateCheckinExecutor::with_base("http://127.0.0.1:1", true, reqwest::Client::new());
+        let outcome = executor
+            .checkin(&request(), &context(Some(COOKIE)))
+            .await
+            .expect("outcome");
+        match outcome {
+            CheckinOutcome::Failed { category, summary } => {
+                assert_eq!(category, CheckinErrorCategory::Transport);
+                assert!(summary.contains("could not be read"), "{summary}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 
     #[tokio::test]

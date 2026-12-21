@@ -14,7 +14,10 @@ mod alerts;
 mod api;
 mod auth;
 
-pub use account::{upsert_dumate_credential, upsert_lingxi_credential};
+pub use account::{
+    upsert_comate_credential, upsert_dumate_credential, upsert_lingxi_credential,
+    upsert_raccoon_credential, upsert_teleagent_credential,
+};
 
 #[cfg(test)]
 mod tests;
@@ -148,9 +151,25 @@ pub struct AdminState {
     pub workbuddy_poll_guard: PollThrottle,
     pub trae_auth: TraeAuthClient,
     pub trae_flow_locks: FlowLocks,
+    pub qwenwork_auth: crate::providers::qwenwork::login::QwenworkAuthClient,
+    pub qwenwork_flow_locks: FlowLocks,
     pub limiter: LoginLimiter,
-    /// JoyCode OAuth login handler state (local callback server).
-    pub joycode_login_state: Arc<crate::providers::joycode::login::LoginHandlerState>,
+    /// Serializes the single JoyCode authorization slot per flow.
+    pub joycode_flow_locks: FlowLocks,
+    /// Serializes the single Raccoon authorization slot per flow.
+    pub raccoon_flow_locks: FlowLocks,
+    /// Serializes the single Loomy authorization slot per flow.
+    pub loomy_flow_locks: FlowLocks,
+    /// Serializes the single Lingxi authorization slot per flow.
+    pub lingxi_flow_locks: FlowLocks,
+    /// Host for Lingxi web login (real host in prod; a mock in tests).
+    pub lingxi_auth_base: String,
+    /// Workspace/auth host for the Loomy login (real host in prod; a mock in
+    /// tests). Defaults to `https://loomy.xunfei.cn`.
+    pub loomy_auth_base: String,
+    /// Auth host for the Raccoon code exchange (real host in prod; a mock in
+    /// tests). Defaults to `https://xiaohuanxiong.com`.
+    pub raccoon_auth_base: String,
     /// In-process scheduler health; the runtime replaces this with its shared
     /// instance so the dashboard reflects real rotation state.
     pub scheduler: Arc<crate::scheduler::Scheduler>,
@@ -254,9 +273,8 @@ impl AdminState {
         let workbuddy_auth =
             WorkbuddyAuthClient::new(http.clone()).with_identity(workbuddy_identity);
         let trae_auth = TraeAuthClient::new(http.clone());
-        let joycode_login_state = Arc::new(
-            crate::providers::joycode::login::LoginHandlerState::new(300),
-        );
+        let qwenwork_auth =
+            crate::providers::qwenwork::login::QwenworkAuthClient::new(http.clone());
         Self {
             storage,
             accounts,
@@ -274,8 +292,16 @@ impl AdminState {
             workbuddy_poll_guard: PollThrottle::default(),
             trae_auth,
             trae_flow_locks: FlowLocks::default(),
+            qwenwork_auth,
+            qwenwork_flow_locks: FlowLocks::default(),
             limiter,
-            joycode_login_state,
+            joycode_flow_locks: FlowLocks::default(),
+            raccoon_flow_locks: FlowLocks::default(),
+            loomy_flow_locks: FlowLocks::default(),
+            loomy_auth_base: crate::providers::loomy::region::WORKSPACE_BASE.to_string(),
+            lingxi_flow_locks: FlowLocks::default(),
+            lingxi_auth_base: crate::providers::lingxi::region::GATEWAY_BASE.to_string(),
+            raccoon_auth_base: crate::providers::raccoon::HOST.to_string(),
             scheduler: Arc::new(crate::scheduler::Scheduler::default()),
             key_auth: Arc::new(crate::api::ApiKeyAuth::default()),
         }
@@ -289,7 +315,8 @@ pub fn router(state: AdminState) -> Router {
         .route("/admin/api/setup", post(auth::setup))
         .route("/admin/api/login", post(auth::login))
         .route("/admin/api/recover", post(auth::recover))
-        .route("/oauth/callback", get(api::oauth_callback));
+        .route("/oauth/callback", get(api::oauth_callback))
+        .route("/authorize", get(api::oauth_authorize_callback));
     let protected = Router::new()
         .route("/admin/api/session", get(auth::session_info))
         .route("/admin/api/logout", post(auth::logout))
@@ -361,6 +388,19 @@ pub fn router(state: AdminState) -> Router {
             "/admin/api/auth/loomy/session",
             post(api::import_loomy_session),
         )
+        .route("/admin/api/auth/loomy/start", post(api::start_loomy_auth))
+        .route(
+            "/admin/api/auth/loomy/{flow_id}",
+            get(api::loomy_flow_status),
+        )
+        .route(
+            "/admin/api/auth/loomy/{flow_id}/complete",
+            post(api::complete_loomy_auth),
+        )
+        .route(
+            "/admin/api/auth/loomy/{flow_id}/cancel",
+            post(api::cancel_loomy_flow),
+        )
         .route(
             "/admin/api/auth/teleagent/session",
             post(api::import_teleagent_session),
@@ -378,8 +418,52 @@ pub fn router(state: AdminState) -> Router {
             post(api::import_lingxi_session),
         )
         .route(
+            "/admin/api/auth/lingxi/qr/start",
+            post(api::start_lingxi_qr_auth),
+        )
+        .route(
+            "/admin/api/auth/lingxi/{flow_id}",
+            get(api::lingxi_qr_flow_status),
+        )
+        .route(
+            "/admin/api/auth/lingxi/sms/start",
+            post(api::start_lingxi_sms_auth),
+        )
+        .route(
+            "/admin/api/auth/lingxi/{flow_id}/complete",
+            post(api::complete_lingxi_sms_auth),
+        )
+        .route(
+            "/admin/api/auth/lingxi/{flow_id}/cancel",
+            post(api::cancel_lingxi_flow),
+        )
+        .route(
             "/admin/api/auth/dumate/session",
             post(api::import_dumate_session),
+        )
+        .route(
+            "/admin/api/auth/comate/session",
+            post(api::import_comate_session),
+        )
+        .route(
+            "/admin/api/auth/raccoon/session",
+            post(api::import_raccoon_session),
+        )
+        .route(
+            "/admin/api/auth/raccoon/start",
+            post(api::start_raccoon_auth),
+        )
+        .route(
+            "/admin/api/auth/raccoon/{flow_id}",
+            get(api::raccoon_flow_status),
+        )
+        .route(
+            "/admin/api/auth/raccoon/{flow_id}/complete",
+            post(api::complete_raccoon_auth),
+        )
+        .route(
+            "/admin/api/auth/raccoon/{flow_id}/cancel",
+            post(api::cancel_raccoon_flow),
         )
         .route(
             "/admin/api/auth/trae/session",
@@ -445,12 +529,32 @@ pub fn router(state: AdminState) -> Router {
             post(api::cancel_trae_flow),
         )
         .route(
+            "/admin/api/auth/qwenwork/start",
+            post(api::start_qwenwork_auth),
+        )
+        .route(
+            "/admin/api/auth/qwenwork/{flow_id}",
+            get(api::qwenwork_flow_status),
+        )
+        .route(
+            "/admin/api/auth/qwenwork/{flow_id}/complete",
+            post(api::complete_qwenwork_auth),
+        )
+        .route(
+            "/admin/api/auth/qwenwork/{flow_id}/cancel",
+            post(api::cancel_qwenwork_flow),
+        )
+        .route(
             "/admin/api/auth/joycode/start",
             post(api::start_joycode_auth),
         )
         .route(
             "/admin/api/auth/joycode/{flow_id}",
             get(api::joycode_flow_status),
+        )
+        .route(
+            "/admin/api/auth/joycode/{flow_id}/complete",
+            post(api::complete_joycode_auth),
         )
         .route(
             "/admin/api/auth/joycode/{flow_id}/cancel",

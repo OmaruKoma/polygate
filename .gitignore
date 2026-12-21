@@ -20,10 +20,20 @@ tools/teleagent-account*.json
 tools/qwenwork-account*.json
 tools/comate-account*.json
 tools/loomy-account*.json
+tools/raccoon-account*.json
 tools/polygate-session.json
 
 # Extracted Lingxi access/refresh seed (plaintext tokens); never commit.
 tools/lingxi-seed*.txt
 
+# Extracted DuMate bearer + console cookie seeds (plaintext); never commit.
+tools/dumate-seed*.txt
+tools/dumate-account*.txt
+
 # Local scratch (reverse-engineering extracts); never commit.
 /.scratch
+
+# Local scratch: /v1/models probe output and Python bytecode caches.
+/mm.json
+mm.json
+tools/__pycache__/

@@ -3,9 +3,11 @@
 //! A DuMate account is a `personal` gateway bearer (`Authorization: Bearer
 //! <uuid>`) plus the two identifying values the desktop client carries:
 //! `X-Dumate-Account-Id` (the Baidu user id) and `X-Dumate-Device-Id`. The
-//! bearer is minted from the console cookie session and lasts ~18 h; it must be
-//! re-imported after it expires (the desktop client re-mints it automatically,
-//! this adapter reports expiry so the operator knows to re-seed).
+//! bearer is minted from the console cookie session and measured 2026-12-17 at
+//! ~24 h (not the ~18 h the first reverse-engineering pass estimated); a mint
+//! inside that window returns the same token unchanged, and only an expired
+//! one is replaced. With the console cookie stored, the adapter re-mints
+//! automatically; without it, expiry is reported for a manual re-import.
 //!
 //! Nothing is generated here: a missing bearer is an import error, never a
 //! fabricated token.
@@ -27,7 +29,10 @@ pub struct DumateCredential {
     pub access_token: String,
     /// `X-Dumate-Account-Id` — the Baidu user id. Optional but recommended.
     pub account_id: String,
-    /// `X-Dumate-Device-Id` — the desktop device id. Optional.
+    /// `X-Dumate-Device-Id` — the desktop device id (`device_info.node`'s
+    /// `deriveDeviceID`, persisted at `qianfan_desk_xdg/data/sts/device_id.json`).
+    /// Required by the `gpt-*` catalogue models (400 "required headers invalid"
+    /// without it); other models ignore it.
     pub device_id: String,
     /// Console cookie header (shared Baidu points ledger with Comate). Optional;
     /// present enables the quota probe, absent leaves quota `unknown`.
@@ -74,12 +79,32 @@ impl DumateCredential {
                 "DuMate access token must be a single token without whitespace",
             ));
         }
+        let device_id = first_string(value, "device_id").unwrap_or_default();
+        let account_id = first_string(value, "account_id")
+            .or_else(|| first_string(value, "user_domain_id"))
+            .unwrap_or_default();
+        // The upstream is model-dependent here: `doubao-*` / `minimax-*` answer
+        // 400 "required headers invalid" without the identifying set while
+        // `glm-5` / `qwen4-max` accept a bare bearer. `device_id` cannot be
+        // derived and `account_id` is what the client always carries, so both
+        // are required on import: an account is never allowed to create a
+        // request that some models reject.
+        if device_id.is_empty() {
+            return Err(GatewayError::auth_invalid(
+                "DuMate credential has no device_id; import the seed produced by \
+                 tools/dumate-extract.js (it carries the desktop device id)",
+            ));
+        }
+        if account_id.is_empty() {
+            return Err(GatewayError::auth_invalid(
+                "DuMate credential has no account_id; re-import the seed produced by \
+                 tools/dumate-extract.js",
+            ));
+        }
         Ok(Self {
             access_token,
-            account_id: first_string(value, "account_id")
-                .or_else(|| first_string(value, "user_domain_id"))
-                .unwrap_or_default(),
-            device_id: first_string(value, "device_id").unwrap_or_default(),
+            account_id,
+            device_id,
             console_cookie: first_string(value, "console_cookie")
                 .or_else(|| first_string(value, "dumate_cookie"))
                 .or_else(|| first_string(value, "cookie"))
@@ -93,10 +118,14 @@ impl DumateCredential {
         self.expires_at > 0 && now >= self.expires_at
     }
 
-    /// True when the bearer expires inside `skew_seconds`, or when its lifetime
-    /// is unknown (refresh once rather than present an unjudged token).
+    /// True only when the expiry is known and falls inside `skew_seconds`.
+    ///
+    /// An unknown expiry (`0`) does NOT trigger a refresh: the console mint is
+    /// idempotent and returns the same bearer until it truly expires, so treating
+    /// "unknown" as "refresh now" would cost one mint call per request. The
+    /// extract tool always records `expires_at`, so this is the rare fallback.
     pub fn needs_refresh(&self, now: i64, skew_seconds: i64) -> bool {
-        self.expires_at <= 0 || now.saturating_add(skew_seconds) >= self.expires_at
+        self.expires_at > 0 && now.saturating_add(skew_seconds) >= self.expires_at
     }
 
     /// Account hint for the admin list; the tail of a hash, never the token.
@@ -130,9 +159,10 @@ impl DumateCredential {
 
     /// Parse the seed the operator exports (`key=value` lines).
     ///
-    /// Keys: `access_token` (required), `account_id`, `device_id`,
-    /// `expires_at` (epoch seconds). Comments/unknown keys are ignored so a
-    /// seed with a header/notes still imports.
+    /// Keys: `access_token` (required), `device_id` (required — the upstream
+    /// gates every model on it), `account_id`, `expires_at` (epoch seconds).
+    /// Comments/unknown keys are ignored so a seed with a header/notes still
+    /// imports.
     pub fn from_seed(seed: &str) -> Result<Self, GatewayError> {
         let mut access_token = String::new();
         let mut account_id = String::new();
@@ -160,6 +190,22 @@ impl DumateCredential {
         if access_token.is_empty() {
             return Err(GatewayError::auth_invalid(
                 "DuMate seed has no `access_token=` line",
+            ));
+        }
+        // Every model now rejects a request that lacks the three identifying
+        // headers (`required headers invalid`), and `device_id` is the one that
+        // cannot be synthesized. Refuse an import that would create an account
+        // whose every call is a guaranteed 400.
+        if device_id.is_empty() {
+            return Err(GatewayError::auth_invalid(
+                "DuMate seed has no `device_id=` line; re-run tools/dumate-extract.js \
+                 (it reads qianfan_desk_xdg/data/sts/device_id.json) or copy the value \
+                 from the signed-in desktop client",
+            ));
+        }
+        if account_id.is_empty() {
+            return Err(GatewayError::auth_invalid(
+                "DuMate seed has no `account_id=` line; re-run tools/dumate-extract.js",
             ));
         }
         Ok(Self {
@@ -278,7 +324,7 @@ mod tests {
         assert!(!parsed.is_expired(199));
         assert!(parsed.needs_refresh(190, 30));
         parsed.expires_at = 0;
-        assert!(parsed.needs_refresh(0, 300));
+        assert!(!parsed.needs_refresh(0, 300));
     }
 
     #[test]
@@ -295,6 +341,30 @@ mod tests {
     fn a_seed_without_token_is_rejected() {
         let error = DumateCredential::from_seed("account_id=1\n").expect_err("no token");
         assert!(error.message.contains("access_token"));
+    }
+
+    #[test]
+    fn a_seed_without_device_id_is_rejected() {
+        // Every model now requires the identifying header set; an account whose
+        // device id is empty would 400 on every request.
+        let error = DumateCredential::from_seed("access_token=abc\naccount_id=u1\n")
+            .expect_err("no device");
+        assert!(error.message.contains("device_id"));
+    }
+
+    #[test]
+    fn a_credential_without_device_id_is_rejected() {
+        let credential = Credential::from_value(json!({"access_token": "t"}));
+        let error =
+            DumateCredential::from_credential(&credential, Region::Cn).expect_err("no device");
+        assert!(error.message.contains("device_id"));
+    }
+
+    #[test]
+    fn a_seed_without_account_id_is_rejected() {
+        let error = DumateCredential::from_seed("access_token=abc\ndevice_id=1|windows.x\n")
+            .expect_err("no account");
+        assert!(error.message.contains("account_id"));
     }
 
     #[test]

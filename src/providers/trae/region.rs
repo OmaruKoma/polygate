@@ -20,12 +20,20 @@ pub const CHAT_PATH: &str = "/api/agent/v3/llm_utils_chat";
 pub const CHAT_PATH_WITH_APP: &str = "/api/agent/v3/llm_utils_chat?app_id=1030602";
 pub const MODELS_PATH: &str = "/api/ide/v1/get_detail_param";
 pub const OAUTH_EXCHANGE_PATH: &str = "/cloudide/api/v3/trae/oauth/ExchangeToken";
+/// ExchangeToken v3 path used by the 3.4.x IDE client (2026-12-21): it takes
+/// `AuthCode` + `CodeVerifier` for the first exchange and a signed
+/// `DeviceProof` for refresh.
+pub const OAUTH_EXCHANGE_PATH_V3: &str = "/trae/api/v3/oauth/ExchangeToken";
 pub const OAUTH_USER_INFO_PATH: &str = "/cloudide/api/v3/trae/GetUserInfo";
 pub const USAGE_PATH: &str = "/trae/api/v2/pay/ide_user_ent_usage";
 pub const PAY_STATUS_PATH: &str = "/trae/api/v1/pay/ide_user_pay_status";
 pub const CHECKIN_STATUS_PATH: &str = "/trae/api/v2/ug/checkin_credits/status";
 pub const CHECKIN_CLAIM_PATH: &str = "/trae/api/v2/ug/checkin_credits/claim";
 pub const DEFAULT_FUNCTION: &str = "solo_work_lite";
+
+/// Host that still serves the legacy `/cloudide/api/v3/trae/oauth/ExchangeToken`
+/// path for refresh tokens minted before the 3.4.x flow (no device keypair).
+pub const LEGACY_OAUTH_BASE: &str = "https://api.trae.com.cn";
 
 /// Product id the chat gateway binds the call to (`?app_id=`). The live
 /// gateway rejects `llm_utils_chat` without it (`binding: expr_path=app_id`).
@@ -48,7 +56,10 @@ pub static CN: TraeRealm = TraeRealm {
     region: Region::Cn,
     chat_base: "https://trae-api-cn.mchost.guru",
     pay_base: "https://api.trae.cn",
-    oauth_base: "https://api.trae.com.cn",
+    // The 3.4.x IDE client exchanges against `api.trae.cn` (verified from its
+    // own log, 2026-12-21). `api.trae.com.cn` still answers the old
+    // `/cloudide/...` path for older credentials.
+    oauth_base: "https://api.trae.cn",
     default_domain: "trae.cn",
     domain_suffixes: &["trae.cn", "trae.com.cn"],
 };

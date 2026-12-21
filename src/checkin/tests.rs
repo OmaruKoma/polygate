@@ -649,6 +649,41 @@ async fn unknown_outcome_is_never_retried_blindly() {
 }
 
 #[tokio::test]
+async fn a_definitively_failed_day_is_retried_automatically_within_the_budget() {
+    // A `Failed` row whose category says the grant was not applied may be
+    // retried by the automatic loop while the attempt budget lasts. This is
+    // what rescues a transient connect failure at the 00:05 schedule.
+    let fixture = Fixture::memory().await;
+    let account = fixture
+        .create(ProviderKind::Dumate, Region::Cn, "retry")
+        .await;
+    fixture.executor.script(
+        &account.id,
+        [MockCheckinStep::Outcome(CheckinOutcome::Failed {
+            category: CheckinErrorCategory::Transport,
+            summary: "status could not be read".into(),
+        })],
+    );
+    let first = fixture.service.checkin(&account.id).await.expect("first");
+    assert_eq!(first.status, CheckinStatus::Failed);
+
+    fixture
+        // The fixture clock is 03:00 UTC == 11:00 Asia/Shanghai, so a schedule
+        // right now sits inside its occurrence + catch-up window.
+        .set_schedule(&account, policy("Asia/Shanghai", "11:00"))
+        .await;
+    let results = fixture.service.run_due().await.expect("due");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].status, CheckinStatus::Succeeded);
+    assert_eq!(fixture.executor.checkin_calls(), 2);
+
+    // Budget spent (max_attempts = 2): another tick leaves the day alone.
+    let again = fixture.service.run_due().await.expect("due again");
+    assert!(again.is_empty());
+    assert_eq!(fixture.executor.checkin_calls(), 2);
+}
+
+#[tokio::test]
 async fn an_unsupported_day_is_re_run_only_on_manual_retry() {
     let fixture = Fixture::memory().await;
     let account = fixture

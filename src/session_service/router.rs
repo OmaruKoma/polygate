@@ -106,11 +106,17 @@ impl SessionRouter {
         &self.scheduler
     }
 
+    /// Park one (account, model) pair for the configured quarantine window.
+    /// Delegates to the scheduler, which owns the per-account model map.
+    pub fn quarantine_model(&self, account_id: &str, model: Option<&str>) {
+        self.scheduler.quarantine_model(account_id, model);
+    }
+
     /// Resolve (creating if necessary) the binding for this key and acquire all
     /// concurrency permits. The returned lease must be kept until the upstream
     /// call — or the SSE body — is finished.
     pub async fn open(&self, key: SessionKey) -> Result<RouteLease, GatewayError> {
-        self.open_excluding(key, &[]).await
+        self.open_excluding(key, &[], None).await
     }
 
     /// Same as [`open`], but pins the account for kinds without a native
@@ -118,12 +124,17 @@ impl SessionRouter {
     /// provider *and* one account: switching either one wastes the upstream
     /// prompt cache and changes the answer quality mid-task.
     ///
+    /// `model` is the upstream model this attempt targets. Accounts parked for
+    /// that model only (DuMate's per-model rate limit) are skipped, and a pin or
+    /// binding on such an account is dropped instead of being reused.
+    ///
     /// The pin lives in memory for `scheduler.session_ttl_secs`; it is never
     /// written to the database, so repeated turns cost no storage round trip.
     pub async fn open_affine(
         &self,
         key: SessionKey,
         excluded: &[String],
+        model: Option<&str>,
     ) -> Result<RouteLease, GatewayError> {
         key_validate(&key)?;
         let map_key = format!(
@@ -156,7 +167,12 @@ impl SessionRouter {
                 Some(account)
                     if account.enabled
                         && account.auth_status.is_dispatchable()
-                        && self.scheduler.accepts_pin(&account_id).await =>
+                        && self.scheduler.accepts_pin(&account_id).await
+                        && !self.scheduler.model_cooling_for(
+                            &account_id,
+                            model,
+                            chrono::Utc::now().timestamp(),
+                        ) =>
                 {
                     Some(account_id)
                 }
@@ -171,7 +187,7 @@ impl SessionRouter {
         let account_id = match pinned {
             Some(account_id) => account_id,
             None => {
-                let account = self.select_account(&key, excluded).await?;
+                let account = self.select_account(&key, excluded, model).await?;
                 let account_id = account.id.clone();
                 self.affinity.lock().expect("affinity map").insert(
                     map_key,
@@ -209,6 +225,7 @@ impl SessionRouter {
             credential,
             credential_revision: authorization.credential_revision,
             upstream_session_id: String::new(),
+            model: std::sync::Mutex::new(None),
             failure: Mutex::new(None),
         })
     }
@@ -221,10 +238,11 @@ impl SessionRouter {
         &self,
         key: SessionKey,
         excluded: &[String],
+        model: Option<&str>,
     ) -> Result<RouteLease, GatewayError> {
         key_validate(&key)?;
         if !self.is_sticky(key.kind) {
-            return self.open_stateless(key, excluded).await;
+            return self.open_stateless(key, excluded, model).await;
         }
 
         let mut binding = self.sessions.get(&key).await?;
@@ -239,9 +257,18 @@ impl SessionRouter {
             self.sessions.discard_expired(&key).await?;
             binding = self.sessions.get(&key).await?;
         }
+        // An account parked for this model answers nothing useful right now, so
+        // a binding on it is rebound instead of reused (same failover path as an
+        // explicitly excluded account).
         if let Some(session) = &binding {
-            if excluded.contains(&session.account_id) {
-                let account = self.select_account(&key, excluded).await?;
+            if excluded.contains(&session.account_id)
+                || self.scheduler.model_cooling_for(
+                    &session.account_id,
+                    model,
+                    chrono::Utc::now().timestamp(),
+                )
+            {
+                let account = self.select_account(&key, excluded, model).await?;
                 self.sessions.rebind(&key, &account.id).await?;
                 binding = self.sessions.get(&key).await?;
             }
@@ -250,14 +277,20 @@ impl SessionRouter {
         let mut upstream = match binding {
             Some(session) => session.upstream_session_id,
             None => {
-                let account = self.select_account(&key, excluded).await?;
+                let account = self.select_account(&key, excluded, model).await?;
                 let generated = new_upstream_id();
                 let outcome = self
                     .sessions
                     .bind_if_absent(&key, &account.id, Some(&generated))
                     .await?;
-                if excluded.contains(&outcome.session.account_id) {
-                    let account = self.select_account(&key, excluded).await?;
+                if excluded.contains(&outcome.session.account_id)
+                    || self.scheduler.model_cooling_for(
+                        &outcome.session.account_id,
+                        model,
+                        chrono::Utc::now().timestamp(),
+                    )
+                {
+                    let account = self.select_account(&key, excluded, model).await?;
                     self.sessions.rebind(&key, &account.id).await?;
                     self.sessions
                         .get(&key)
@@ -303,6 +336,7 @@ impl SessionRouter {
             credential,
             credential_revision: authorization.credential_revision,
             upstream_session_id: upstream.unwrap_or_default(),
+            model: std::sync::Mutex::new(None),
             failure: Mutex::new(None),
         })
     }
@@ -314,8 +348,9 @@ impl SessionRouter {
         &self,
         key: SessionKey,
         excluded: &[String],
+        model: Option<&str>,
     ) -> Result<RouteLease, GatewayError> {
-        let account = self.select_account(&key, excluded).await?;
+        let account = self.select_account(&key, excluded, model).await?;
         let slot = self.sessions.acquire_slot(&key, &account).await?;
         let account_id = account.id.clone();
         let authorization = self
@@ -336,6 +371,7 @@ impl SessionRouter {
             credential,
             credential_revision: authorization.credential_revision,
             upstream_session_id: String::new(),
+            model: std::sync::Mutex::new(None),
             failure: Mutex::new(None),
         })
     }
@@ -346,7 +382,10 @@ impl SessionRouter {
     /// the original provider error.
     pub async fn report_failure(&self, lease: &RouteLease, error: &GatewayError) {
         if let Ok(mut slot) = lease.failure.lock() {
-            *slot = Some(error.kind);
+            *slot = Some(LeaseFailure {
+                kind: error.kind,
+                retry_after: error.retry_after,
+            });
         }
         // A slow, unreachable or no-longer-usable upstream must not keep the
         // whole conversation: drop the alias pin so the next turn can hash to a
@@ -410,7 +449,16 @@ impl SessionRouter {
     /// Persist the request count/TTL (sticky) and release the permits.
     pub async fn finish(&self, lease: RouteLease) {
         let failure = lease.failure.lock().ok().and_then(|slot| *slot);
-        self.scheduler.release(&lease.account_id, failure);
+        let model = lease.model_hint();
+        match failure {
+            Some(failure) => self.scheduler.release_with_retry(
+                &lease.account_id,
+                Some(failure.kind),
+                failure.retry_after,
+                model.as_deref(),
+            ),
+            None => self.scheduler.release(&lease.account_id, None),
+        }
         match lease.held {
             HeldLease::Binding(binding) => {
                 if let Err(error) = binding.finish().await {
@@ -428,11 +476,12 @@ impl SessionRouter {
         &self,
         key: &SessionKey,
         excluded: &[String],
+        model: Option<&str>,
     ) -> Result<crate::accounts::Account, GatewayError> {
         let mut candidates = self.accounts.list_available(key.kind, key.region).await?;
         candidates.retain(|account| !excluded.contains(&account.id));
         self.scheduler
-            .select(key.kind, key.region, &candidates)
+            .select_for(key.kind, key.region, &candidates, model)
             .await
     }
 }
@@ -453,9 +502,21 @@ pub struct RouteLease {
     credential: Credential,
     credential_revision: Option<i64>,
     upstream_session_id: String,
+    /// Upstream model id this request is being sent to. Used so a per-model rate
+    /// limit (`Guard-Retry-After-Ms`) parks only that model, not the account.
+    model: std::sync::Mutex<Option<String>>,
     /// Last error observed for this lease; consumed by `finish` so the
-    /// scheduler sees one outcome per request.
-    failure: Mutex<Option<ErrorKind>>,
+    /// scheduler sees one outcome per request. The upstream retry hint travels
+    /// with it so an account-level rate limit can park the account for the
+    /// duration the upstream named.
+    failure: Mutex<Option<LeaseFailure>>,
+}
+
+/// One request outcome: the error kind plus an optional upstream cooldown hint.
+#[derive(Debug, Clone, Copy)]
+pub struct LeaseFailure {
+    pub kind: ErrorKind,
+    pub retry_after: Option<u64>,
 }
 
 impl std::fmt::Debug for RouteLease {
@@ -484,6 +545,18 @@ impl RouteLease {
 
     pub fn credential(&self) -> &Credential {
         &self.credential
+    }
+
+    /// Record the upstream model this attempt targets, so `finish` can park the
+    /// cooldown at model granularity.
+    pub fn set_model(&self, model: impl Into<String>) {
+        if let Ok(mut slot) = self.model.lock() {
+            *slot = Some(model.into());
+        }
+    }
+
+    fn model_hint(&self) -> Option<String> {
+        self.model.lock().ok().and_then(|slot| slot.clone())
     }
 
     pub fn provider_context(&self) -> ProviderContext {

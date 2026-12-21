@@ -812,6 +812,84 @@ async fn an_expiring_credential_is_refreshed_once_and_persisted_with_cas() {
 }
 
 #[tokio::test]
+async fn a_device_key_credential_refreshes_on_v3_with_device_proof() {
+    let (private_pem, public_pem) = crate::providers::trae::auth::new_device_key_pair().unwrap();
+    let device_credential = Credential::from_value(json!({
+        "access_token": "jwt-old",
+        "refresh_token": "refresh-old",
+        "uid": "uid-1",
+        "domain": "trae.cn",
+        "machine_id": "0123456789abcdef0123456789abcdef",
+        "device_id": "4228095471807545",
+        "device_private_key": private_pem,
+        "device_public_key": public_pem,
+        "expires_at": chrono::Utc::now().timestamp() - 60,
+    }));
+    const V3: &str = "/trae/api/v3/oauth/ExchangeToken";
+    let server = spawn_server(|request| match request.path() {
+        V3 => exchange_reply(),
+        _ => Reply::json(404, "{}"),
+    })
+    .await;
+    let store = store(device_credential.clone(), 7);
+    let provider = provider(&server.base_url)
+        .with_credentials_store(Arc::clone(&store) as Arc<dyn CredentialStore>);
+    let status = provider
+        .auth_status_with_context(&context(), &device_credential)
+        .await
+        .unwrap();
+    assert_eq!(status, crate::accounts::AuthStatus::Valid);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path(), V3);
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["ClientID"], "ono9krqynydwx5");
+    assert_eq!(body["RefreshToken"], "refresh-old");
+    assert_eq!(body["DeviceInfo"]["DeviceID"], "4228095471807545");
+    assert_eq!(
+        body["DeviceInfo"]["MachineID"],
+        "0123456789abcdef0123456789abcdef"
+    );
+    assert_eq!(body["DeviceInfo"]["PlatformCode"], "IDE_PC");
+    assert_eq!(body["DeviceInfo"]["DevicePublicKey"], public_pem.trim());
+    let proof = &body["DeviceProof"];
+    assert_eq!(proof["Nonce"].as_str().unwrap().len(), 32);
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    let der = STANDARD
+        .decode(proof["Signature"].as_str().unwrap())
+        .unwrap();
+    let signature = p256::ecdsa::Signature::from_der(&der).unwrap();
+    let verifying = {
+        use p256::pkcs8::DecodePublicKey;
+        p256::ecdsa::VerifyingKey::from_public_key_pem(public_pem.trim()).unwrap()
+    };
+    let input = format!(
+        "POST
+{}
+{}
+{}
+{}
+{}",
+        V3,
+        "ono9krqynydwx5",
+        "refresh-old",
+        proof["Timestamp"],
+        proof["Nonce"].as_str().unwrap()
+    );
+    use p256::ecdsa::signature::Verifier;
+    verifying
+        .verify(input.as_bytes(), &signature)
+        .expect("proof verifies against the stored public key");
+
+    // The device keypair survives the persisted refresh.
+    let (current, _) = store.current.lock().clone();
+    assert_eq!(current.get("device_private_key"), Some(private_pem.trim()));
+    assert_eq!(current.get("device_public_key"), Some(public_pem.trim()));
+}
+
+#[tokio::test]
 async fn a_fresh_credential_is_not_refreshed() {
     let server = spawn_server(|_| Reply::json(200, "{}")).await;
     let store = store(fresh_credential(), 7);

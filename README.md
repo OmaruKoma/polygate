@@ -5,14 +5,14 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-5bc4b5" alt="License"></a>
   <img src="https://img.shields.io/badge/rust-1.85%2B-000?logo=rust&logoColor=white" alt="Rust">
-  <img src="https://img.shields.io/badge/version-0.2.42-5bc4b5" alt="Version">
-  <img src="https://img.shields.io/badge/tests-924%20passing-59bd91" alt="Tests">
-  <img src="https://img.shields.io/badge/providers-11-5bc4b5" alt="Providers">
+  <img src="https://img.shields.io/badge/version-0.2.121-5bc4b5" alt="Version">
+  <img src="https://img.shields.io/badge/tests-1244%20passing-59bd91" alt="Tests">
+  <img src="https://img.shields.io/badge/providers-14-5bc4b5" alt="Providers">
 </p>
 
 <p align="center">
 你代不过我你信吗 🤣<br>
-<sub>多 Provider 账号池 + Coding Agent API 网关 —— 一个 10 MB 的 Rust 二进制，把 10 个上游的账号池变成三个标准接口。</sub>
+<sub>多 Provider 账号池 + Coding Agent API 网关 —— 一个 10 MB 的 Rust 二进制，把 14 个上游的账号池变成三个标准接口。</sub>
 </p>
 
 ---
@@ -49,7 +49,7 @@ SQLite 持久化、账号调度、模型别名、请求日志与签到管理。�
 
 ## 截图
 
-部署在软路由上的实际控制台（10 个 Provider、10 个账号，真实上游流量）：
+部署在软路由上的实际控制台（14 个 Provider、26 个账号，真实上游流量，累计约 46 亿 token）：
 
 <p align="center"><img src="docs/images/dashboard.png" width="900" alt="仪表盘"></p>
 
@@ -105,13 +105,14 @@ SQLite 持久化、账号调度、模型别名、请求日志与签到管理。�
 | Qoder（阿里） | Intl | 同上 | **LiveVerified** |
 | WorkBuddy（腾讯） | CN | 设备码 / 登录态 | **LiveVerified** |
 | WorkBuddy（腾讯） | Intl | 同上 | **LiveVerified** |
-| Loomy（讯飞） | CN | 导入桌面端会话（14 天） | **LiveVerified** |
+| Loomy（讯飞） | CN | 浏览器授权（回贴 `loomy-desktop://` 深链，cookie→session）或导入会话（14 天） | **LiveVerified** |
 | OfficeAce（华为 AgentArts） | CN | 华为云授权（PKCE + DPoP + STS） | **LiveVerified** |
 | Doubao（字节，含豆包工作） | CN | 导入桌面端登录态 + 设备三件套（device_id / web_id / fp） | experimental（**豆包工作 5 个第三方模型为实验性**） |
-| TeleAgent（中国电信星辰） | CN | 导入桌面端令牌（tenant:JWT）+ 设备标识 | **LiveVerified** |
-| QwenWork（千问办公） | CN | 导入桌面端 OAuth 对（access + refresh） | **LiveVerified** |
-| JoyCode（京东科技） | CN | 导入桌面端 pt_key（`~/.joycode/auth.json`） | **LiveVerified** |
-| DuMate（百度） | CN | 导入 personal gateway bearer（约 18 小时）+ 可选控制台 Cookie | **LiveVerified** |
+| TeleAgent（中国电信星辰） | CN | `import-teleagent` 导入 tenant:JWT（约 7 天）；模型仅暴露官方 6 个 | **LiveVerified** |
+| QwenWork（千问办公） | CN | 浏览器授权（PKCE 回贴回调）或导入 OAuth 对 | **LiveVerified** |
+| JoyCode（京东科技） | CN | 浏览器授权（回贴 `pt_key`）或导入 `~/.joycode/auth.json` | **LiveVerified** |
+| DuMate（百度） | CN | 导入 personal gateway bearer + 控制台 Cookie（带 cookie 时网关自动重换，不用每天重导） | **LiveVerified** |
+| Raccoon（商汤小浣熊） | CN | 浏览器授权（回贴 `office-raccoon://` 深链，保存 access/refresh 配对并自动续期）或导入会话 JWT `xhx_token`（约 30 天） | **LiveVerified**（真实账号 §13.4 七项全测） |
 | TRAE（字节） | CN | 导入客户端登录态（refresh JWT，14 天） | **LiveVerified** |
 | Mock | — | 无 | 仅测试与本地演示 |
 
@@ -119,11 +120,11 @@ SQLite 持久化、账号调度、模型别名、请求日志与签到管理。�
 
 | 已用真实账号确认的项 | Provider |
 | --- | --- |
-| 授权 | CodeArts CN/Intl、Qoder CN/Intl、WorkBuddy CN/Intl、Loomy、OfficeAce、Doubao、TeleAgent、QwenWork、JoyCode、TRAE、DuMate |
-| 模型目录 | CodeArts CN（10）/Intl（2）、Qoder CN/Intl（11/15）、WorkBuddy CN/Intl（15/23）、Loomy（10）、OfficeAce（24）、Doubao（3 档对话 + 5 个工作模型，工作模型实验性）、TeleAgent（3）、QwenWork（14）、JoyCode（5）、TRAE（35）、DuMate（55） |
-| 对话（网关日志 200） | CodeArts CN、WorkBuddy CN（含 SSE）、Loomy、Doubao CN、TeleAgent CN（含 SSE）、QwenWork CN（两种方言，含 SSE 与工具调用）、JoyCode CN（含 SSE、工具调用与视觉）、TRAE CN（含 SSE 与视觉）、DuMate CN（含 SSE、真实工具调用与视觉） |
-| 额度 | CodeArts CN、Qoder CN、Loomy、OfficeAce、Doubao CN（免费账号为 unknown，不写 0）、TeleAgent CN、QwenWork CN（credits，无总额字段）、JoyCode CN（套餐积分 remaining/total）、DuMate CN（Baidu points，需导入控制台 Cookie；无 Cookie 为 unknown） |
-| 签到（每日自动 + 管理台手动） | CodeArts CN、Qoder CN/Intl（+100 credits）、WorkBuddy CN（+100 credits）、TeleAgent CN（每日 100 积分）、TRAE CN（每日签到）、DuMate CN（每日 +500 积分，需导入控制台 Cookie） |
+| 授权 | CodeArts CN/Intl、Qoder CN/Intl、WorkBuddy CN/Intl、Loomy、OfficeAce、Doubao、TeleAgent、QwenWork、JoyCode、TRAE、DuMate、Raccoon |
+| 模型目录 | CodeArts CN（10）/Intl（2）、Qoder CN/Intl（11/15）、WorkBuddy CN/Intl（15/23）、Loomy（10）、OfficeAce（24）、Doubao（3 档对话 + 5 个工作模型，工作模型实验性）、TeleAgent（3）、QwenWork（14）、JoyCode（5）、TRAE（35）、DuMate（55）、Raccoon（7 个：sn-glm-5-3 / sn-kimi-k3-1-pro / sn-qwen4-max / sn-sensenova-* / sn-deepseek-v4-1-flash-1017） |
+| 对话（网关日志 200） | CodeArts CN、WorkBuddy CN（含 SSE）、Loomy、Doubao CN、TeleAgent CN（含 SSE）、QwenWork CN（两种方言，含 SSE 与工具调用）、JoyCode CN（含 SSE、工具调用与视觉）、TRAE CN（含 SSE 与视觉）、DuMate CN（含 SSE、真实工具调用与视觉）、Raccoon CN（真实账号：普通 200、SSE、工具调用 `get_weather`、断开即取消均通过网关） |
+| 额度 | CodeArts CN、Qoder CN、Loomy、OfficeAce、Doubao CN（免费账号为 unknown，不写 0）、TeleAgent CN、QwenWork CN（credits，无总额字段）、JoyCode CN（套餐积分 remaining/total）、DuMate CN（Baidu points，需导入控制台 Cookie；无 Cookie 为 unknown）、Raccoon CN（available_points，每请求 1 分；实测 6299） |
+| 签到（每日自动 + 管理台手动） | CodeArts CN、Qoder CN/Intl（+100 credits）、WorkBuddy CN（+100 credits）、TeleAgent CN（每日 100 积分）、TRAE CN（每日签到）、DuMate CN（每日 +500 积分，需导入控制台 Cookie）、Raccoon CN（默认只读对账 `daily_grant`；`checkin.claim_enabled` 开启后可调桌面领取接口，默认关闭） |
 
 签到默认不执行：provider 选项 `checkin.claim_enabled = "true"` 是显式授权，开启后网关为这些
 Provider 的每个账号建立每日计划（Asia/Shanghai 00:05 起、每个账号每天最多 5 分钟抖动、1 小时补跑），
@@ -280,6 +281,19 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 
 ## 运行时占用
 
+**这个实例实际吃掉的 token**（线上网关 `request_logs` 汇总，2026-11-09 至 2026-12-09）：
+
+| 指标 | 数值 |
+| --- | --- |
+| 累计请求 | 23,079 次 |
+| 累计输入 token | 4,600,910,228（约 46 亿） |
+| 累计输出 token | 14,297,620（约 1430 万） |
+| **累计总计** | **4,615,207,848（约 46.2 亿 token）** |
+| 平均每次 | 约 20 万 token（典型 agent 长上下文会话） |
+
+> 一个普通账号池一个月跑出约 46 亿 token——这就是"免费额度"的真实水位。
+> 数字随每次请求增长，`GET /admin/api/usage` 或管理台「用量」页随时可查现值。
+
 **软路由实测**（Kwrt / IPQ6000，4×Cortex-A53，928 MB RAM，aarch64-musl 静态产物）：
 
 | 指标 | 数值 |
@@ -352,6 +366,7 @@ cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.17
 | `server.max_body_bytes` | 16 MiB | 请求体上限 |
 | `server.request_timeout_secs` | 600 | 单次请求超时（含长输出） |
 | `server.cors_origins` | 空 | 浏览器跨域白名单；空 = 仅同源 |
+| `server.model_list` | `all` | `/v1/models` 广告面：`all` = 别名 + 原生；`aliases` = 只列别名（原生仍可 `provider::model` 调用） |
 | `auth.api_keys` / `POLYGATE_API_KEY` | 必填 | 数据面网关 key，≥16 字符，可多把 |
 | `admin.setup_local_only` | `true` | 首次初始化只允许 loopback（服务器上用 SSH 隧道做） |
 | `admin.secure_cookie` | 跟随 `public_url` | 强制会话 Cookie 带 `Secure` |

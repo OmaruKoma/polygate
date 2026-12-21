@@ -105,6 +105,11 @@ pub struct ChatResponse {
     pub finish_reason: FinishReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    /// The concrete upstream model an alias was actually routed to, when the
+    /// provider reports it out of band (DuMate `X-Dumate-Gw-Realmodel`). `None`
+    /// for providers that do not expose it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_model: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -122,6 +127,7 @@ impl ChatResponse {
             message,
             finish_reason,
             usage: None,
+            real_model: None,
             created_at: Utc::now(),
         }
     }

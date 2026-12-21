@@ -7,14 +7,16 @@
 //! route Coding2API documents for deployments where the callback is not
 //! reachable (`admin_auth.py:124-160`, `355-370`).
 //!
-//! The machine/device identity is **operator-supplied**. The reference generates
-//! a fresh hex32 pair per login; PolyGate refuses to fabricate device identities
-//! and therefore requires the pair at flow start. It is stored encrypted with
-//! the flow and persisted with the credential so refresh stays consistent.
+//! The machine/device identity is **operator-supplied** when given; when left
+//! blank the flow generates a fresh hex32 pair per login (the TRAE-only
+//! exception in AGENTS.md §2). The 3.4.x flow also generates a PKCE verifier and
+//! a P-256 device keypair; all of it is stored encrypted with the flow and the
+//! keypair + verifier are persisted with the credential so refresh stays
+//! consistent.
 //!
 //! One flow at a time is a global admin constraint (the callback URL carries no
-//! flow id of its own). The pasted URL is bound to the flow through its
-//! `loginTraceID` when present.
+//! flow id of its own). The pasted code callback is bound to the flow through
+//! its `loginTraceID` (a per-login UUID in 3.4.x) when present.
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -33,6 +35,12 @@ use super::flow::{flow_aad, view, FlowView};
 pub struct TraeFlowSecrets {
     pub machine_id: String,
     pub device_id: String,
+    #[serde(default)]
+    pub code_verifier: String,
+    #[serde(default)]
+    pub device_private_key: String,
+    #[serde(default)]
+    pub device_public_key: String,
 }
 
 impl AdminState {
@@ -43,39 +51,46 @@ impl AdminState {
         machine_id: Option<String>,
         device_id: Option<String>,
     ) -> Result<FlowView, GatewayError> {
-        let machine_id = machine_id
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let device_id = device_id
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let (Some(machine_id), Some(device_id)) = (machine_id, device_id) else {
+        let (machine_id, device_id) = (
+            machine_id.unwrap_or_default(),
+            device_id.unwrap_or_default(),
+        );
+        // Blank ids are allowed: the provider generates a fresh hex32 pair per
+        // login (matching Coding2API). A provided value must still be opaque.
+        if (!machine_id.is_empty() && !is_token_safe(&machine_id))
+            || (!device_id.is_empty() && !is_token_safe(&device_id))
+        {
             return Err(GatewayError::new(
                 ErrorKind::BadRequest,
-                "TRAE login needs the operator-supplied machineId and deviceId \
-                 (32 hex characters each); PolyGate does not generate device identities",
-            ));
-        };
-        // The desktop client sends the telemetry machine id (64 hex chars) and
-        // the numeric device id, not a 32-hex pair. Require a safe opaque token,
-        // not a fixed length, or a real installation's ids are rejected.
-        if !is_token_safe(&machine_id) || !is_token_safe(&device_id) {
-            return Err(GatewayError::new(
-                ErrorKind::BadRequest,
-                "machineId and deviceId must be the desktop client's opaque ids                  (letters/digits/dash/underscore only)",
+                "machineId and deviceId, when provided, must be the desktop client's opaque ids \
+                 (letters/digits/dash/underscore only)",
             ));
         }
 
         let now = Utc::now();
         self.storage.admin().expire_flows(now).await?;
         self.ensure_no_active_flow(now).await?;
-        let start =
-            self.trae_auth
-                .start(region, &machine_id, &device_id, &self.settings.redirect_url)?;
+        // TRAE 3.4.x only accepts a loopback `/authorize` callback on the
+        // client's own port; bind it to the gateway listener port the same way
+        // QwenWork does. Browsers on other machines never reach it: the page
+        // that lands there is copied back into the panel as before.
+        let port = url::Url::parse(&self.settings.redirect_url)
+            .ok()
+            .and_then(|url| url.port_or_known_default())
+            .unwrap_or(8787);
+        let callback_url = format!("http://127.0.0.1:{port}/authorize");
+        let start = self
+            .trae_auth
+            .start(region, &machine_id, &device_id, &callback_url)?;
         let flow_id = uuid::Uuid::new_v4().to_string();
+        // Persist the pair `start` actually used (operator-supplied or generated),
+        // so refresh and inference replay the same identity.
         let secrets = TraeFlowSecrets {
-            machine_id,
-            device_id,
+            machine_id: start.machine_id,
+            device_id: start.device_id,
+            code_verifier: start.code_verifier,
+            device_private_key: start.device_private_key,
+            device_public_key: start.device_public_key,
         };
         let encoded = serde_json::to_vec(&secrets)
             .map_err(|_| GatewayError::internal("cannot encode authorization secrets"))?;
@@ -95,7 +110,7 @@ impl AdminState {
             region: region.as_str().into(),
             status: "pending".into(),
             authorize_url: start.auth_url,
-            redirect_uri: self.settings.redirect_url.clone(),
+            redirect_uri: callback_url,
             ticket_id: start.login_trace_id,
             secrets_encrypted: encrypted,
             requested_name,
@@ -173,11 +188,14 @@ impl AdminState {
             }
         }
 
-        match self
-            .trae_auth
-            .complete(region, raw_url, &secrets.machine_id, &secrets.device_id)
-            .await
-        {
+        let material = crate::providers::trae::auth::TraeDeviceMaterial::new(
+            &secrets.machine_id,
+            &secrets.device_id,
+            &secrets.code_verifier,
+            &secrets.device_private_key,
+            &secrets.device_public_key,
+        );
+        match self.trae_auth.complete(region, raw_url, &material).await {
             Ok(credential) => {
                 let account = match persist_trae_login(
                     self,

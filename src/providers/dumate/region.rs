@@ -12,7 +12,8 @@
 //! The wire is standard OpenAI chat completions (messages / tools /
 //! tool_choice / stream, `tool_calls` on the way back). Authentication is a
 //! `personal` gateway token (`Authorization: Bearer <uuid>`) minted by the
-//! console cookie session; it is valid for ~18 h and reused across restarts.
+//! console cookie session; measured 2026-12-17 it lasts ~24 h (the first pass
+//! estimated ~18 h) and is reused across restarts.
 //! Two identifying headers ride along (`X-Dumate-Account-Id`,
 //! `X-Dumate-Device-Id`); a request with only the bearer still answers 200, so
 //! they are sent when the operator imported them but never required.
@@ -43,6 +44,13 @@ pub fn max_json_body() -> usize {
 /// exposes. The points overview is read with the console cookie.
 pub const CONSOLE_BASE: &str = "https://console.bce.baidu.com";
 pub const QUOTA_OVERVIEW_PATH: &str = "/api/dumate/points/quota_overview";
+/// Mint / re-mint the `personal` gateway bearer from the console cookie session.
+/// This is exactly what the desktop client calls at startup; unlike the bearer
+/// itself the cookie lives far longer (seen valid to 2028), so the bearer can
+/// be refreshed automatically instead of re-seeding every wallet-window expiry (~24 h measured).
+pub const TOKEN_MINT_PATH: &str = "/api/dumate/app/token/get";
+/// Re-mint this long before the bearer expires.
+pub const REFRESH_SKEW_SECONDS: i64 = 1800;
 
 /// Single CN deployment.
 pub fn supported(region: crate::config::Region) -> bool {

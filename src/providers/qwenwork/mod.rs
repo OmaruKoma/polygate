@@ -17,6 +17,7 @@ mod convert;
 pub mod credential;
 mod events;
 pub mod http;
+pub mod login;
 pub mod models;
 pub mod provider;
 pub mod quota;

@@ -266,6 +266,24 @@ impl ModelCatalog {
             .collect()
     }
 
+    /// Declared limits for one provider's upstream model: input window and
+    /// output cap. `None` means the provider published no value; callers must
+    /// treat that as unknown, never as unlimited.
+    pub fn model_limits(
+        &self,
+        provider: &ProviderKey,
+        upstream_id: &str,
+    ) -> (Option<u64>, Option<u64>) {
+        self.entries
+            .iter()
+            .find(|entry| {
+                entry.provider == *provider
+                    && (entry.upstream_id == upstream_id || entry.id == upstream_id)
+            })
+            .map(|entry| (entry.context_window, entry.max_output))
+            .unwrap_or((None, None))
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

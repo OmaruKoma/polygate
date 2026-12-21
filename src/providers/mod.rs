@@ -33,6 +33,7 @@ mod registry;
 mod tests;
 
 pub mod codearts;
+pub mod comate;
 pub mod doubao;
 pub mod dumate;
 pub mod joycode;
@@ -42,16 +43,19 @@ pub mod officeace;
 pub mod profile;
 pub mod qoder;
 pub mod qwenwork;
+pub mod raccoon;
 pub mod teleagent;
 pub mod trae;
 pub mod workbuddy;
 
 pub use codearts::{ClientHeaders, CodeArtsHttp, CodeArtsProvider};
+pub use comate::ComateProvider;
 pub use doubao::DoubaoProvider;
 pub use joycode::JoycodeProvider;
 pub use loomy::LoomyProvider;
 pub use officeace::OfficeAceProvider;
 pub use qwenwork::QwenworkProvider;
+pub use raccoon::RaccoonProvider;
 pub use teleagent::TeleagentProvider;
 pub use trae::provider::TraeProvider;
 pub use workbuddy::provider::WorkbuddyProvider;
@@ -702,4 +706,30 @@ pub fn unsupported_capability(info: &ProviderInfo, capability: Capability) -> Ga
         info.key(),
         capability
     ))
+}
+
+/// Rough input-token estimate for a request, used only to bound retry spend —
+/// never for billing or a hard model limit. Tool arguments/results and image
+/// blocks dominate a coding-agent context, so they are counted by bytes too;
+/// four bytes per token is the usual English/JSON ratio and deliberately
+/// imprecise in the safe (over-counting for ASCII, under for CJK) direction.
+pub fn estimated_input_tokens(request: &ChatRequest) -> u64 {
+    const BYTES_PER_TOKEN: u64 = 4;
+    let mut bytes: u64 = request.model.len() as u64;
+    for message in &request.messages {
+        for block in &message.content {
+            bytes += match block {
+                ContentBlock::Text { text } | ContentBlock::Reasoning { text } => text.len() as u64,
+                ContentBlock::ToolCall(call) => (call.name.len() + call.arguments.len()) as u64,
+                ContentBlock::ToolResult(result) => result.content.len() as u64,
+                ContentBlock::Unsupported { data, .. } => {
+                    serde_json::to_string(data).map(|s| s.len()).unwrap_or(0) as u64
+                }
+            };
+        }
+    }
+    for tool in &request.tools {
+        bytes += serde_json::to_string(tool).map(|s| s.len()).unwrap_or(0) as u64;
+    }
+    bytes / BYTES_PER_TOKEN
 }
