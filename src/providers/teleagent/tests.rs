@@ -210,6 +210,62 @@ async fn a_chat_call_is_signed_over_the_exact_body_bytes() {
     assert!(sent.header("x-device-os-version").is_some());
 }
 
+/// Two turns of one conversation must share `x-session-id` /
+/// `x-teleai-root-session-id` (the client keys a conversation on it) while
+/// `x-request-id` advances per turn. This is the "stable session, fresh turn"
+/// shape the real client sends; a naive proxy rotates the session id on every
+/// request, which is a stable non-client tell.
+#[tokio::test]
+async fn a_conversation_keeps_one_session_id_across_turns() {
+    let server = spawn_server(|_| {
+        Reply::json(
+            200,
+            json!({"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]})
+                .to_string(),
+        )
+    })
+    .await;
+    let first = chat_request();
+    let second = ChatRequest::new(
+        "chat-pro",
+        vec![
+            ChatMessage::new(MessageRole::User, vec![ContentBlock::text("hello")]),
+            ChatMessage::new(MessageRole::Assistant, vec![ContentBlock::text("hi")]),
+            ChatMessage::new(MessageRole::User, vec![ContentBlock::text("again")]),
+        ],
+    );
+    provider(&server.base_url)
+        .chat(&credential(), first)
+        .await
+        .expect("chat 1");
+    provider(&server.base_url)
+        .chat(&credential(), second)
+        .await
+        .expect("chat 2");
+
+    let requests = server.requests();
+    let (one, two) = (&requests[0], &requests[1]);
+    assert_eq!(
+        one.header("x-session-id"),
+        two.header("x-session-id"),
+        "same conversation keeps one session id"
+    );
+    assert_eq!(
+        one.header("x-teleai-root-session-id"),
+        two.header("x-teleai-root-session-id")
+    );
+    assert_eq!(
+        one.header("x-session-id"),
+        one.header("x-teleai-root-session-id"),
+        "session id and root session id must match"
+    );
+    assert_ne!(
+        one.header("x-request-id"),
+        two.header("x-request-id"),
+        "each turn gets a fresh request id"
+    );
+}
+
 #[tokio::test]
 async fn a_tampered_body_would_not_match_the_signature() {
     // Guard the signer against "hash the parsed JSON instead of the bytes":

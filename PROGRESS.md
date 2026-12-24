@@ -8178,3 +8178,74 @@ GET  /admin/api/accounts?kind=suanlidou&region=cn → 1 条，auth_status valid
 - **未做/边界**：未发起真实 TRAE 上游登录（需浏览器与账号；上游请求形态取自本机客户端日志，全部测试为本地 Mock）。
   旧凭据（无设备密钥）仍可走 legacy 路径刷新；如上游下线旧端点则需重登一次获取设备密钥。
   管理台生成的登录默认回调端口 = 监听端口（8787）；浏览器若不在本机，粘贴回调仍走面板输入框。
+
+## §174 SSE 心跳 + 客户端断连可见化（0.2.122，2026-12-22）
+
+- **触发**：外部朋友经 Funnel 调用时报"一直 timeout，但 curl 是好的"。只读排查线上 0.2.121：
+  网关健康（`/health` ok、6 天未重启、无 OOM），近 24h 请求日志 183→695 条几乎全是同一个
+  `officeace→deepseek-v4.1.new-mix` 会话，HTTP 全 200（仅 1 条 DuMate 429/quota），p50 7.2s / max 35.5s，
+  最大在途 2；但 `input_tokens` 一路涨到 **838756（峰值 83.9 万）**——客户端每轮全量重放历史、无压缩。
+  定位两个可改的网关侧缺口：
+  1. `Sse::new(...)` 未接 keep-alive，预填充/思考期间（10–35s 静默）网关一个字节都不发，浏览器/中间层
+     的读超时或 idle 上限会误杀"只是在思考"的请求；Funnel 冷握手再叠 2–5s。
+  2. `observing_stream` 只在流正常结束或上游报错时写日志；客户端中途超时断开时 body future 被 drop、
+     `None` 分支不执行 → **超时请求根本不落库**（日志"全 200"是有偏的）。
+- **修改**：
+  - `src/api/mod.rs`：流式响应改为 `Sse::new(body).keep_alive(KeepAlive::new().interval(15s).text("keepalive"))`。
+    axum 的 `.text()` 发的是 SSE 注释帧（`: keepalive\n\n`），客户端解析器忽略、但会重置 idle 计时，不影响 data 流。
+    新增常量 `SSE_KEEPALIVE_INTERVAL=15s`、`SSE_KEEPALIVE_TEXT="keepalive"`。
+  - `src/api/logging.rs`：`observing_stream` 引入 `DisconnectLog`（`Drop` 守卫，持有未写的 `LogContext`）。
+    正常结束分支 `take()` 走原逻辑；若流被中途 drop（客户端超时/断开），`Drop` 里 `Handle::try_current().spawn`
+    写一行 `499 Cancelled`（复用 `ErrorKind::Cancelled` → http 499 / category cancelled），超时请求不再隐形。
+    `request_logs` 无 schema 改动。
+- **测试**：新增 `api::logging::tests::a_dropped_stream_records_a_cancelled_log`（drop 未终止的流 → 断言落 1 行
+  http_status=499 且 usage 不计数）。全量 **1245 passed**；`cargo clippy --all-targets -- -D warnings`、
+  `cargo fmt --check` 干净。
+- **部署**：`bash deploy-router.sh`（zigbuild aarch64-musl）→ 线上 0.2.122，`--version`/`/health` 一致。
+- **未做/边界**：keepalive 改变的是"静默期不致命"，不解决根因——那条会话 83.9 万 tokens/轮本身应由客户端
+  做上下文压缩/截断（非网关职责）。断连日志为 best-effort（依赖 runtime 在 drop 时仍存活）。
+  心跳不改变任何 Provider 语义、不注入 data 帧。
+
+## §175 CodeArts 体验版 token 套餐额度解析（0.2.123，2026-12-22）
+
+- **触发**：操作者的 CodeArts 国际版（`snap-access.ap-southeast-1`）账号 `hw167787121848817` 是**体验版**，
+  插件显示 `Tokens用量：1455(0.03%)`，但 PolyGate 面板额度恒为「未知」。
+- **根因**：`/snap-manager/v1/statistics/plugin` 同一接口有两种套餐口径。付费号是**积分**
+  （`metrics[].name="usageTotalPackageCredit"` → `package_credit_amount`/`package_credit_remain`），
+  体验版/教育/福利号是 **token**（`metrics[].name="usageTokenChatMessages"` → `package_token_amount`(总额)/
+  `usage_token_num`(已用)）。CN 号（`hsggga`）走积分分支解析正常（9050/1490/7559），Intl 体验版无积分指标 →
+  旧 `parse_quota` 只认积分、直接判 `unknown`。协议来自本地 `codearts2api`（操作者本人作品）
+  `app/codearts/subscription.py` / `internal/subscription/subscription.go` 的真实解析。
+- **修改**：`src/providers/codearts/quota.rs` 重写为两分支——`parse_credit_package`（原逻辑保留）+ 新增
+  `parse_token_package`（单位 `Tokens`，剩余 = `package_token_amount − usage_token_num` 下限 0，缺失总额保持
+  `unknown`，`raw` 保留 `package_name`/`package_status`/`start_date`/`end_date`/`used_tokens`/`model_metrics[]`）。
+  同时存在时积分优先。**未新增接口调用**——用的就是已有 `/statistics/plugin`，只补解析。面板 `quotaText`
+  本就支持 `tokens` 单位，无需改前端。
+- **测试**：`quota.rs` 新增 `token_package_reports_remaining_as_total_minus_used`（1455/5000000→剩 4998545）、
+  `token_package_without_a_total_stays_unknown`、`credit_metric_wins_when_both_present`。全量 **1248 passed**；
+  clippy `-D warnings`、fmt 干净。
+- **部署**：`bash deploy-router.sh` → 线上 0.2.123。
+- **边界**：token 余额「剩余」按套餐总额减已用推得；真正的独立账户余额接口是插件的
+  `/api/v1/user/tokens/balance`（公网 `opengw.developer.huaweicloud.com`），PolyGate 未接（不需要，套餐额度已够用）。
+
+## §176 TeleAgent 会话/轮次 id 作用域对齐（0.2.124，2026-12-22）
+
+- **触发**：参考 `liao96312/teleagent-proxy`（方案 A 反代）的指纹取证，问"我们方案 A 有何差别"。
+  只吸收**协议正确性**部分，不搬身份冒充（AGENTS.md §2 红线）。
+- **差别结论**：签名算法完全一致（两轮 HMAC、`superagent-auth-v1`、key=JWT 第三段）。差别在
+  他们额外做：解 safeStorage 取 token、body 键序重排、把真实装机版本/ClientHello 对齐、会话/轮次
+  id 分层——后三者中"body 重排/TLS 伪装/读进程密钥"属冒充，不搬；"会话/轮次 id 作用域"是正确性，采纳。
+- **修改**（`src/providers/teleagent/`）：
+  - `http.rs`：`signed_headers` 接收 `session_id`；`x-session-id`/`x-teleai-root-session-id` 改为**按对话
+    恒定**（复用之，不再每请求 `Uuid::new_v4`）；`x-request-id`/`x-message-id`/`x-teleai-query-id`/
+    `x-teleai-upstream-request-id` 由 `turn_uuid(session)` 派生（同轮稳定、轮间新）。新增
+    `session_anchor(&ChatRequest)`（首条 user 文本 sha256→UUID 形，模型无关）与 `turn_uuid`。
+  - `provider.rs`：`chat`/`open_stream_with` 计算 anchor 传下去。
+  - 以上 id 都不进 HMAC（签名只覆盖 method/uri/ts/nonce/appVersion/bodyHash），body 字节不变，验签不受影响。
+- **未做**：body 键序重排（本仓 `preserve_order`+固定插入序已确定，且签实际字节，无必要）、
+  未知模型名改写兜底（保持显式 reject）、TLS/safeStorage/内存提取（红线）。
+- **测试**：`http.rs` 新增 `session_anchor_is_stable_across_a_growing_conversation`、
+  `session_anchor_is_uuid_shaped_and_model_independent`、`turn_uuid_is_fresh_per_call`；
+  `tests.rs` 新增 `a_conversation_keeps_one_session_id_across_turns`（同会话同 `x-session-id`、
+  轮间 `x-request-id` 不同）。全量 **1252 passed**；clippy `-D warnings`、fmt 干净。
+- **部署**：`bash deploy-router.sh` → 线上 0.2.124。

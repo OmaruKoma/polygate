@@ -124,9 +124,13 @@ impl TeleagentProvider {
         credential: TeleagentCredential,
         request: ChatRequest,
     ) -> Result<ChatStream, GatewayError> {
+        let session_id = super::http::session_anchor(&request);
         let body = serde_json::to_vec(&convert::build_body(&request, true)?)
             .map_err(|_| GatewayError::internal("TeleAgent body serialization failed"))?;
-        let response = self.http.open_stream(&credential, &body).await?;
+        let response = self
+            .http
+            .open_stream(&credential, &body, &session_id)
+            .await?;
         let state = StreamState {
             body: Some(response),
             decoder: SseDecoder::new(),
@@ -203,9 +207,13 @@ impl Provider for TeleagentProvider {
     ) -> Result<ChatResponse, GatewayError> {
         ensure_exposed(&request.model)?;
         let credential = self.credential(credential)?;
+        let session_id = super::http::session_anchor(&request);
         let body = serde_json::to_vec(&convert::build_body(&request, false)?)
             .map_err(|_| GatewayError::internal("TeleAgent body serialization failed"))?;
-        let value = self.http.post_chat_json(&credential, &body).await?;
+        let value = self
+            .http
+            .post_chat_json(&credential, &body, &session_id)
+            .await?;
         let id = value
             .get("id")
             .and_then(serde_json::Value::as_str)

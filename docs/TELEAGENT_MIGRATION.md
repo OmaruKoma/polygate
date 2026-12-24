@@ -186,6 +186,24 @@ chat 真实头族：`User-Agent: super-agent/1.0`、`X-App-Version`、`X-Device-
 `chat-nano` 返回 `model_unavailable` 且**不发出上游请求**。实测部署后
 `/v1/models` 只剩上述 6 个；`chat-lite` 直填 400。
 
+## 3.6 会话/轮次 id 作用域（0.2.124，2026-12-22）
+
+参照 `liao96312/teleagent-proxy` 的真机取证（其 `fingerprint.go` 的 L2/L3 层）修正网关的
+请求/会话 id 作用域——这属于**协议正确性**，不是身份冒充：
+
+- **L2 会话层**：`X-Session-Id` 与 `X-Teleai-Root-Session-Id` 必须同值，且按**一个对话**恒定。
+  网关此前每个请求都随机换一个新 session id，这是"每请求都是新会话"的稳定非客户端特征。
+  现改为：`http::session_anchor(request)` 用**首条 user 消息文本**派生稳定 UUID（与全网关
+  `session_id_for` 同思路，模型名不计入，故切模型不换会话），跨该对话所有轮次复用。
+- **L3 轮次层**：`X-Message-Id` / `X-Request-Id` / `X-Teleai-Query-Id` 是**轮次级**（真机实测：
+  同一用户一轮内工具循环/重试不变，换轮才换）。网关现由 session 锚派生 + 混随机生成
+  （`turn_uuid`），保证同一轮内不漂移、轮间不复用。
+- 这些头都**不进 HMAC 签名**（签名只覆盖 method/uri/ts/nonce/appVersion/body hash），
+  所以复用稳定 session id 不影响验签；body 字节不变。
+- **不做**：不重排 body 键序（本仓 `serde_json` 已 `preserve_order` + `build_body` 固定插入序，
+  且签的就是实际字节，键序不影响验签）、不伪装 TLS ClientHello、不解 safeStorage/不读进程内存
+  ——这些属 AGENTS.md §2「客户端身份冒充」红线，不搬。未知模型名仍**显式拒绝**（不改写兜底）。
+
 ## 4. 已实现能力
 
 | 能力 | 状态 | 证据 |

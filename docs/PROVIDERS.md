@@ -36,7 +36,7 @@
   （`Agent-Type: AgentCenter`）的 `model_parameters` 合并，最多探测 6 个 agent，失败不影响清单。
 - **推理**：`POST /api/v2/chat/completions`（OpenAI 形状，SSE），头 `x-auth-token`、`app-id: CodeAgent3.0`、`is_confidential: false`。
 - **会话**：上游以 `x-ot-session-id` / `user-session-id` 头识别；本地 Go 参考实现存在 3 slot 上限。本项目按“每账号最大并发 + 上游会话上限”双重限制，不通过轮换突破。
-- **额度**：`GET /snap-manager/v1/statistics/plugin`。两种参考实现单位不一致（积分 vs token），**首版只展示原始字段并标 `unknown` 单位**，除非运维配置已验证换算。
+- **额度**：`GET /snap-manager/v1/statistics/plugin`。同一响应有两种套餐口径，按账号的套餐自动识别：付费号取 `metrics[].name=="usageTotalPackageCredit"` 的 `package_credit_amount`/`package_credit_remain`（单位 `credits`）；体验版/教育/福利号取 `metrics[].name=="usageTokenChatMessages"` 的 `package_token_amount`(总额)/`usage_token_num`(已用)，剩余 = 总额 − 已用（单位 `tokens`），并保留 `package.*` 与 `model_metrics[]`。两者同时存在时积分优先；缺失总量一律 `unknown`，绝不用 0 代替。
 - **错误分类**：401/403→AuthInvalid；402/14018→QuotaExhausted；1005→ChannelRestricted/Plan；11102→ModelNotFound；`APIG.0602`/`TM.00001041`/并发文本→RateLimited/Concurrency；HTTP 200 内嵌 `error_code` 必须解析。
 - **当前状态**：`experimental`（凭据与刷新流程仅源码核对）。
 
@@ -493,7 +493,7 @@
 
 | Provider | 模型推理 | SSE | Tools | 原生会话恢复 | 额度 | Agent Task | 当前状态 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| CodeArts CN | 已实现（M13-B；Live Verified） | 已实现 | 已实现 | Unsupported（`chat_id` 仅缓存亲和） | 已实现（积分；未知保留） | Unsupported | experimental（Chat/额度/签到已实测；签到按 `USER_LOGIN` 活动动态取 id） |
+| CodeArts CN | 已实现（M13-B；Live Verified） | 已实现 | 已实现 | Unsupported（`chat_id` 仅缓存亲和） | 已实现（积分 / token 套餐按需识别；未知保留） | Unsupported | experimental（Chat/额度/签到已实测；签到按 `USER_LOGIN` 活动动态取 id） |
 | Qoder CN | 已实现（COSY 签名；Live Verified） | 已实现（信封 SSE；Live Verified） | 已实现（tool_calls；Live Verified） | Unsupported（无 upstream session / 取消接口） | 已实现（积分；Live Verified） | 已实现（campaign；管理员手工触发，Live Verified） | experimental（授权/模型/额度/Chat/SSE/工具/签到均已 Live Verified；签到开启后每日自动执行，亦可管理台手动触发） |
 | Qoder Intl | 计划 | 计划 | 计划 | 计划 | 已实现（未实测） | 已实现（campaign；需运维提供 runtime-info 设备身份） | experimental（签到已在真实账号上确认出现 100 credits 活动） |
 | TRAE CN | 已实现（M14-D；MockVerified） | 已实现（MockVerified） | 已实现（MockVerified） | Unsupported（无 upstream session） | 已实现（credits；M14-E，MockVerified） | Unsupported | experimental（授权/刷新/额度/签到均 MockVerified；无真实账号） |
@@ -763,7 +763,7 @@ Coding2API 的适配行为：
 
 | Provider / 区域 | 认证 | 模型发现 | 额度查询 | 会话管理 | SSE | Tool Calling | OpenAI API | Anthropic API | Agent Tasks | 状态 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| CodeArts CN | 源码（STS AK/SK + security_token + DPoP P-256，`SDK-HMAC-SHA256`） | 源码（`/v1/model/builtin`，`Agent-Type: PromptCenter`） | 源码（`/snap-manager/v1/statistics/plugin`，**单位 Unknown**） | 部分（`x-ot-session-id`/`user-session-id`；本地 Go 用共享槽，非每会话独占） | 源码（OpenAI SSE，重组） | 源码（增量合并） | 原生 | 需转换 | — | experimental |
+| CodeArts CN | 源码（STS AK/SK + security_token + DPoP P-256，`SDK-HMAC-SHA256`） | 源码（`/v1/model/builtin`，`Agent-Type: PromptCenter`） | 源码（`/snap-manager/v1/statistics/plugin`，积分或 token，按套餐识别） | 部分（`x-ot-session-id`/`user-session-id`；本地 Go 用共享槽，非每会话独占） | 源码（OpenAI SSE，重组） | 源码（增量合并） | 原生 | 需转换 | — | experimental |
 | CodeArts Intl | 未验证（仅预留 `ap-southeast-1` 配置） | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | — | — | — | unavailable |
 | Qoder CN | 已实现并实测（COSY：AES-128-CBC 身份密文 + RSA 包装 + 自定义 base64；仅 4 个签名头） | 已实现并实测（`/algo/api/v2/model/list?Encode=1`） | 已实现并实测（`/api/v2/quota/usage`） | 无原生会话（`native_session=false`） | 已实现并实测（`{statusCodeValue, body}` 信封） | 已实现并实测（聚合流式 `tool_calls`；多轮工具结果） | 需转换 | 需转换 | — | experimental（CN 已 Live Verified） |
 | Qoder Intl | 源码（独立 `global` 凭据，不与 CN 互通） | 源码（同路径，独立主机） | 源码（`openapi.qoder.sh`） | 部分（同上） | 源码 | 源码 | 需转换 | 需转换 | — | unavailable |

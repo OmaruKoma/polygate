@@ -31,7 +31,7 @@ use axum::{
     extract::{rejection::JsonRejection, Extension, Request, State},
     http::{header, HeaderMap, HeaderValue, Method},
     middleware::{self, Next},
-    response::{IntoResponse, Response, Sse},
+    response::{sse::KeepAlive, IntoResponse, Response, Sse},
     routing::{get, post},
     Json, Router,
 };
@@ -502,6 +502,15 @@ const RATE_LIMIT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_se
 /// headers for longer than this.
 const FIRST_PAYLOAD_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Idle time between server keep-alive frames. A long prompt spends 10–35 s in
+/// upstream prefill before the first content token, and the gateway sends no
+/// bytes during that gap. Browsers and middle layers without a read timeout
+/// would otherwise abort a request that is merely still thinking; a periodic
+/// SSE comment keeps the connection alive and resets those idle timers without
+/// touching the payload stream.
+const SSE_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+const SSE_KEEPALIVE_TEXT: &str = "keepalive";
+
 /// Shared pipeline for every wire API: validate → resolve model → dispatch.
 async fn handle_wire<W: WireRequest>(
     state: &ApiState,
@@ -866,7 +875,14 @@ async fn dispatch<W: WireRequest>(
                                 None => stream,
                             };
                             let translator = request.translator(resolved.exposed_id.clone());
-                            return Ok(Sse::new(sse::to_sse(stream, translator)).into_response());
+                            let body = sse::to_sse(stream, translator);
+                            return Ok(Sse::new(body)
+                                .keep_alive(
+                                    KeepAlive::new()
+                                        .interval(SSE_KEEPALIVE_INTERVAL)
+                                        .text(SSE_KEEPALIVE_TEXT),
+                                )
+                                .into_response());
                         }
                         Err(error) => {
                             let account =

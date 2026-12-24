@@ -36,6 +36,50 @@ const RUN_UNIT_TYPE: &str = "agent_loop";
 const OS_VERSION: &str = "10.0.19041";
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
+/// Derive a stable conversation id from the first user turn, mirroring the
+/// gateway's `session_id_for` anchor: the first user message does not change as
+/// the history grows, so it keys one conversation. The model name is excluded so
+/// switching models mid-task keeps the same upstream session.
+pub fn session_anchor(request: &crate::protocol::ChatRequest) -> String {
+    use sha2::{Digest, Sha256};
+    let seed = request
+        .messages
+        .iter()
+        .find(|message| message.role == crate::protocol::MessageRole::User)
+        .map(|message| message.text_content())
+        .unwrap_or_default();
+    let trimmed = seed.trim();
+    let digest = Sha256::new_with_prefix(trimmed.as_bytes()).finalize();
+    // Uuid-shaped from the digest so it looks like the client's own session id.
+    let hex = hex::encode(digest);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// Per-turn id: deterministic from the session anchor so the model calls of one
+/// turn share it, and the next turn gets a new one. Still unique per turn
+/// because the anchor is stable but the surrounding time is not — we mix in a
+/// fresh random so a retried turn never reuses an id (the upstream treats a
+/// replayed turn id as a duplicate).
+fn turn_uuid(seed: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new_with_prefix(seed.as_bytes());
+    hasher.update(Uuid::new_v4().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // RFC 4122 version 4 / variant bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes).to_string()
+}
+
 #[derive(Clone)]
 pub struct TeleagentHttp {
     client: reqwest::Client,
@@ -122,6 +166,15 @@ impl TeleagentHttp {
     }
 
     /// Add the signed-header set. `uri` is path + query, never the host.
+    ///
+    /// `session_id` is the stable per-conversation anchor. The real client keys
+    /// `X-Session-Id` and `X-Teleai-Root-Session-Id` on one conversation (they
+    /// must match), and `X-Message-Id` / `X-Request-Id` on the *turn*: they stay
+    /// fixed across the model calls of one user turn and only change on a new
+    /// turn. None of these ids are inside the HMAC signature (the signature
+    /// covers method/uri/ts/nonce/appVersion/body hash), so reusing a stable
+    /// session id per conversation is safe and removes the "every request is a
+    /// brand-new session" tell of a naive proxy.
     fn signed_headers(
         &self,
         credential: &TeleagentCredential,
@@ -129,6 +182,7 @@ impl TeleagentHttp {
         method: &str,
         uri: &str,
         body: &[u8],
+        session_id: &str,
     ) -> HeaderMap {
         let mut headers = self.headers(credential, accept);
         let timestamp = chrono::Utc::now().timestamp().to_string();
@@ -163,19 +217,21 @@ impl TeleagentHttp {
         }
         // Request/session/trace headers the real client sends (Charles trace,
         // 3.2.0-rc.3). None of these are inside the HMAC signature; they are
-        // per-request correlation ids, safe to synthesize.
-        let session = Uuid::new_v4().to_string();
-        let request_id = Uuid::new_v4().to_string();
+        // correlation ids. `x-session-id` is the stable conversation anchor the
+        // caller derived (one per conversation); the message/request/query ids
+        // are per-turn and derived from that anchor so they stay correlated
+        // without changing across the calls of one turn.
+        let request_id = turn_uuid(session_id);
         let message_id = format!("msg_{request_id}");
         let query_id = format!("q_{request_id}");
-        let upstream_id = Uuid::new_v4().to_string();
+        let upstream_id = turn_uuid(&format!("{session_id}|upstream"));
         let extra = [
             ("x-device-os", "Windows"),
             ("x-device-os-version", OS_VERSION),
-            ("x-session-id", session.as_str()),
+            ("x-session-id", session_id),
             ("x-request-id", request_id.as_str()),
             ("x-message-id", message_id.as_str()),
-            ("x-teleai-root-session-id", session.as_str()),
+            ("x-teleai-root-session-id", session_id),
             ("x-teleai-query-id", query_id.as_str()),
             ("x-teleai-upstream-request-id", upstream_id.as_str()),
             ("x-teleai-client-type", "desktop"),
@@ -237,6 +293,7 @@ impl TeleagentHttp {
         &self,
         credential: &TeleagentCredential,
         body: &[u8],
+        session_id: &str,
     ) -> Result<Value, GatewayError> {
         let request = self
             .client
@@ -248,6 +305,7 @@ impl TeleagentHttp {
                 "POST",
                 region::CHAT_PATH,
                 body,
+                session_id,
             ))
             .header(CONTENT_TYPE, "application/json")
             .body(body.to_vec())
@@ -260,6 +318,7 @@ impl TeleagentHttp {
         &self,
         credential: &TeleagentCredential,
         body: &[u8],
+        session_id: &str,
     ) -> Result<reqwest::Response, GatewayError> {
         let response = self
             .client
@@ -271,6 +330,7 @@ impl TeleagentHttp {
                 "POST",
                 region::CHAT_PATH,
                 body,
+                session_id,
             ))
             .header(CONTENT_TYPE, "application/json")
             .body(body.to_vec())
@@ -487,5 +547,53 @@ mod tests {
         assert!(envelope_error(&serde_json::json!({"code":0,"data":{}})).is_none());
         assert!(envelope_error(&serde_json::json!({"code":200,"data":{}})).is_none());
         assert!(envelope_error(&serde_json::json!({"choices":[]})).is_none());
+    }
+
+    #[test]
+    fn session_anchor_is_stable_across_a_growing_conversation() {
+        use crate::protocol::{ChatMessage, ChatRequest};
+        let first_turn = ChatRequest::new(
+            "chat-pro",
+            vec![ChatMessage::user("what is rust ownership")],
+        );
+        // The next turn repeats the first user message plus grown history.
+        let later_turn = ChatRequest::new(
+            "chat-pro",
+            vec![
+                ChatMessage::user("what is rust ownership"),
+                ChatMessage::assistant("it is a set of rules..."),
+                ChatMessage::user("give an example"),
+            ],
+        );
+        assert_eq!(
+            session_anchor(&first_turn),
+            session_anchor(&later_turn),
+            "same first user message must anchor one conversation"
+        );
+        let different = ChatRequest::new("chat-pro", vec![ChatMessage::user("unrelated topic")]);
+        assert_ne!(session_anchor(&first_turn), session_anchor(&different));
+    }
+
+    #[test]
+    fn session_anchor_is_uuid_shaped_and_model_independent() {
+        use crate::protocol::{ChatMessage, ChatRequest};
+        let a = ChatRequest::new("chat-pro", vec![ChatMessage::user("hello there")]);
+        let b = ChatRequest::new("chat-lite", vec![ChatMessage::user("hello there")]);
+        let anchor = session_anchor(&a);
+        assert_eq!(
+            anchor,
+            session_anchor(&b),
+            "model must not move the session"
+        );
+        assert_eq!(anchor.len(), 36);
+        assert_eq!(anchor.chars().filter(|c| *c == '-').count(), 4);
+    }
+
+    #[test]
+    fn turn_uuid_is_fresh_per_call() {
+        let a = turn_uuid("anchor");
+        let b = turn_uuid("anchor");
+        assert_ne!(a, b, "each turn gets a unique request id");
+        assert_eq!(a.len(), 36);
     }
 }

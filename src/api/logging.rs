@@ -86,20 +86,29 @@ impl LogContext {
 
 /// Wrap a provider stream so the request log is written exactly once, when the
 /// stream ends. Usage frames are captured; an error frame keeps its category.
+///
+/// A client that times out or disconnects drops the response body — and this
+/// future with it — before the upstream ends, so the `None` arm never runs and
+/// nothing would be recorded. A [`DisconnectLog`] lives inside the stream state:
+/// it is consumed by a normal end (the log is written there) and otherwise runs
+/// from `Drop` to write a `499 (Cancelled)` row, so aborted requests become
+/// visible instead of silently missing from the log.
 pub fn observing_stream(inner: ChatStream, log: LogContext) -> ChatStream {
     struct State {
         inner: ChatStream,
-        log: Option<LogContext>,
         input: i64,
         output: i64,
         error: Option<ErrorKind>,
+        // `Some` until the stream ends; `DisconnectLog::drop` covers the case
+        // where it is dropped mid-flight (client gone) instead.
+        guard: Option<DisconnectLog>,
     }
     let state = State {
         inner,
-        log: Some(log),
         input: 0,
         output: 0,
         error: None,
+        guard: Some(DisconnectLog { log: Some(log) }),
     };
     Box::pin(futures_util::stream::unfold(
         state,
@@ -120,22 +129,51 @@ pub fn observing_stream(inner: ChatStream, log: LogContext) -> ChatStream {
                     Some((Err(error), state))
                 }
                 None => {
-                    if let Some(log) = state.log.take() {
-                        let status = match state.error {
-                            None => 200,
-                            Some(kind) => kind.http_status().as_u16(),
-                        };
-                        if state.error.is_none() {
-                            log.record_usage(state.input, state.output).await;
+                    // Claim the log from the guard so its `Drop` (which runs as the
+                    // guard is dropped here) has nothing left to write.
+                    if let Some(mut guard) = state.guard.take() {
+                        if let Some(log) = guard.log.take() {
+                            let status = match state.error {
+                                None => 200,
+                                Some(kind) => kind.http_status().as_u16(),
+                            };
+                            if state.error.is_none() {
+                                log.record_usage(state.input, state.output).await;
+                            }
+                            log.write(status, state.error, state.input, state.output)
+                                .await;
                         }
-                        log.write(status, state.error, state.input, state.output)
-                            .await;
                     }
                     None
                 }
             }
         },
     ))
+}
+
+/// Owns a stream's un-written log. Written on a normal end; if the stream is
+/// dropped first (client timeout or disconnect) `Drop` records the request as
+/// `499 Cancelled` so aborting clients show up in the request log.
+struct DisconnectLog {
+    log: Option<LogContext>,
+}
+
+impl Drop for DisconnectLog {
+    fn drop(&mut self) {
+        if let Some(log) = self.log.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    log.write(
+                        ErrorKind::Cancelled.http_status().as_u16(),
+                        Some(ErrorKind::Cancelled),
+                        0,
+                        0,
+                    )
+                    .await;
+                });
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +219,29 @@ mod tests {
             ),
             (1, 120, 34)
         );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_stream_records_a_cancelled_log() {
+        let storage = Storage::open_memory().await.unwrap();
+        // A stream that never terminates: pulling once yields a delta, then we
+        // drop the body — exactly what a client timeout does.
+        let inner: ChatStream = Box::pin(futures_util::stream::pending::<
+            Result<StreamEvent, crate::error::GatewayError>,
+        >());
+        let stream = observing_stream(inner, context(storage.clone()));
+        // Drop mid-stream without ever reaching a terminal frame.
+        drop(stream);
+
+        // The disconnect write is spawned; give it a turn to run.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let rows = storage.request_logs().list_recent(5).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].http_status, 499);
+        // A cancelled request is not counted as usage.
+        assert_eq!(storage.usage().summary(None).await.unwrap().requests, 0);
     }
 
     #[tokio::test]
