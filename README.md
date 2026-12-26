@@ -3,7 +3,7 @@
 <h1 align="center">PolyGate</h1>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-5bc4b5" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-5bc4b5" alt="License: MITNC-1.0"></a>
   <img src="https://img.shields.io/badge/rust-1.85%2B-000?logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/version-0.2.124-5bc4b5" alt="Version">
   <img src="https://img.shields.io/badge/tests-1252%20passing-59bd91" alt="Tests">
@@ -400,4 +400,6 @@ PolyGate 的协议事实吸收自下列项目的一手实践（只吸收协议�
 
 ## 许可证
 
-[MIT](LICENSE)。所有依赖均为 MIT / Apache-2.0 / BSD / Zlib / ISC 等宽松许可（含多许可选项）。
+本项目采用 [MIT + NO CLAUDE (MITNC-1.0)](LICENSE) 源码可见许可。第 2 条排除了 Anthropic 及该条定义的其他主体。再分发时须保留许可声明及排除条款。
+
+第三方依赖沿用各自的许可证，包括 MIT / Apache-2.0 / BSD / Zlib / ISC 等宽松许可（含多许可选项）。

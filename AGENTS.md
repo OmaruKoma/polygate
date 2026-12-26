@@ -5,7 +5,7 @@
 
 ## 1. 许可证与来源
 
-- 项目采用 **MIT**（`LICENSE`，2026-10-29 生成）。依赖许可证已清点：全部为 MIT / Apache-2.0 / BSD / Zlib / ISC / Unicode-3.0 等宽松许可，含 LGPL 的 `r-efi` 为三选一许可，取 MIT/Apache-2.0 即可。新增依赖仍须逐个核对。
+- 项目采用 **MITNC-1.0** 源码可见许可（见 `LICENSE`）。依赖许可证已清点：全部为 MIT / Apache-2.0 / BSD / Zlib / ISC / Unicode-3.0 等宽松许可，含 LGPL 的 `r-efi` 为三选一许可，取 MIT/Apache-2.0 即可。新增依赖仍须逐个核对。
 - 禁止复制 AGPL-3.0、GPL-3.0 或第三方无 LICENSE 项目的受保护代码；只吸收协议事实与设计结论，独立实现。
 - 本地 `codearts2api` / `codearttray` 为**操作者本人作品**（2026-10-29 确认），复用其代码不受上述第三方限制；复制进本项目时保留原版权声明，并在 `LICENSE` / `NOTICE` 中如实标注来源。其依赖的第三方库仍需单独核对许可证。
 - 新增依赖前确认其许可证与本项目兼容，并在 `Cargo.lock` 中锁定。
